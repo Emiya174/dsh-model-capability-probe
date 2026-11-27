@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Model Capability Probe",
+    "description": "Automatically tests image input and reasoning-level support for models fetched from a provider."
+  }
+}
