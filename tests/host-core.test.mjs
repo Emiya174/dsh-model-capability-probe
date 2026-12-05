@@ -122,6 +122,35 @@ test('conflicting reasoning declarations fail closed instead of picking one', ()
   assert.equal(metadata.reasoningEfforts.high, 'high')
 })
 
+test('verified corrections drop reasoning levels the gateway over-declares', () => {
+  const metadata = core.metadataOfItem({
+    modalities: { input: ['text', 'image'] },
+    reasoning_levels: ['low', 'medium', 'high', 'xhigh', 'max'],
+    supported_reasoning_levels: [
+      { level: 'low', effort: 'low' },
+      { level: 'medium', effort: 'medium' },
+      { level: 'high', effort: 'high' },
+      { level: 'xhigh', effort: 'xhigh' },
+      { level: 'max', effort: 'max' },
+    ],
+  }, 'workbuddy/step-5')
+  assert.deepEqual(Array.from(metadata.reasoningLevels), ['low', 'medium', 'high', 'max'])
+  assert.equal('xhigh' in metadata.reasoningEfforts, false)
+
+  const target = {
+    kind: 'pi-ai',
+    api: 'openai-completions',
+    reasoning: true,
+    thinkingLevelMap: {
+      low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max',
+    },
+  }
+  assert.deepEqual(
+    Array.from(core.candidateReasoningLevels(target, [], 'workbuddy/step-5')),
+    ['off', 'low', 'medium', 'high', 'max'],
+  )
+})
+
 test('transient or malformed metadata responses are never negative-cached', async () => {
   const adapter = piAdapter()
   core.META_CACHE.clear()

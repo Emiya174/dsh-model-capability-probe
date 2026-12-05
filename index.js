@@ -23,6 +23,33 @@ const META_CACHE = new Map()
 const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
 
 /**
+ * Some gateways advertise more reasoning levels than the underlying model
+ * actually documents. Keep verified corrections here; models not listed keep
+ * the provider declaration as-is.
+ */
+const VERIFIED_REASONING_LEVELS = new Map([
+  ['workbuddy/step-5', ['low', 'medium', 'high', 'max']],
+])
+
+function verifiedReasoningLevels(model) {
+  if (typeof model !== 'string') return null
+  const levels = VERIFIED_REASONING_LEVELS.get(model)
+  return levels === undefined ? null : [...levels]
+}
+
+function restrictToVerifiedLevels(levels, efforts, model) {
+  const verified = verifiedReasoningLevels(model)
+  if (verified === null) return { levels, efforts }
+  const allowed = new Set(verified)
+  return {
+    levels: levels.filter(level => allowed.has(level)),
+    efforts: Object.fromEntries(
+      Object.entries(efforts).filter(([level]) => allowed.has(level)),
+    ),
+  }
+}
+
+/**
  * A 256x256 PNG: white background with a centered red square. Small enough for
  * every supported protocol, large enough to survive provider-side minimum
  * dimension checks.
@@ -317,7 +344,7 @@ function metadataUrl(target) {
   return `${trimBase(target.baseURL)}/models`
 }
 
-function metadataOfItem(item) {
+function metadataOfItem(item, model) {
   if (item === null || typeof item !== 'object') return null
   const input = item.modalities?.input
     ?? item.input_modalities
@@ -370,10 +397,11 @@ function metadataOfItem(item) {
     if (!structuredConflicts.has(level) && !fallbackConflicts.has(level)
       && reasoningEfforts[level] === undefined) reasoningEfforts[level] = wire
   }
+  const restricted = restrictToVerifiedLevels(levels, reasoningEfforts, model)
   return {
     inputModalities: Array.isArray(input) ? input.filter(value => typeof value === 'string') : undefined,
-    reasoningLevels: levels,
-    reasoningEfforts,
+    reasoningLevels: restricted.levels,
+    reasoningEfforts: restricted.efforts,
   }
 }
 
@@ -404,7 +432,7 @@ async function metadataFor(adapter, provider, refresh) {
         ? item.id
         : typeof item?.name === 'string' ? item.name.replace(/^models\//u, '') : undefined
       if (id === undefined || id.length === 0) continue
-      const metadata = metadataOfItem(item)
+      const metadata = metadataOfItem(item, id)
       if (metadata !== null) map.set(id, metadata)
     }
   } catch {
@@ -635,21 +663,27 @@ function reasoningBody(target, model, level) {
   }
 }
 
-function candidateReasoningLevels(target, declared) {
+function candidateReasoningLevels(target, declared, model) {
   if (target.kind === 'deepseek') return ['off', 'low', 'high', 'max']
   if (target.kind === 'pi-ai' && target.reasoning === false) return ['off']
   const order = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
   const map = target.thinkingLevelMap
+  let levels
   if (map !== null && typeof map === 'object') {
-    return order.filter(level => {
+    levels = order.filter(level => {
       const mapped = map[level]
       if (mapped === null) return false
       if (level === 'xhigh' || level === 'max') return mapped !== undefined
       return true
     })
+  } else {
+    const set = new Set([...declared, 'off', 'minimal', 'low', 'medium', 'high'])
+    levels = order.filter(level => set.has(level))
   }
-  const set = new Set([...declared, 'off', 'minimal', 'low', 'medium', 'high'])
-  return order.filter(level => set.has(level))
+  const verified = verifiedReasoningLevels(model)
+  return verified === null
+    ? levels
+    : order.filter(level => (level === 'off' && levels.includes('off')) || verified.includes(level))
 }
 
 async function probeImage(target, model, signal) {
@@ -725,15 +759,24 @@ async function modelsFor(ctx, provider, refresh) {
     try {
       const target = await resolveProbeTarget(adapter, provider, item.id)
       fingerprint = probeFingerprint(provider, item.id, target)
-      liveProbeRequests = 1 + candidateReasoningLevels(target, configuredLevels).length
+      liveProbeRequests = 1 + candidateReasoningLevels(target, configuredLevels, item.id).length
       cached = cachedResult(`${fingerprint}\u0000${provider}\u0000${item.id}`)
       effectiveEfforts = target.kind === 'pi-ai' ? effectiveReasoningEfforts(target) : null
       reasoningSupported = target.kind === 'pi-ai' ? target.reasoning === true : null
     } catch {
-      // A listed model can remain visible even when its endpoint is incomplete.
-      // The live probe reports the actionable resolution error.
+      // A listed model can remain visible even when its endpoint is
+      // incomplete. The live probe reports the actionable resolution error.
     }
-    const effectiveLevels = effectiveEfforts !== null ? Object.keys(effectiveEfforts) : configuredLevels
+    let effectiveLevels = effectiveEfforts !== null ? Object.keys(effectiveEfforts) : configuredLevels
+    const verified = verifiedReasoningLevels(item.id)
+    if (verified !== null) {
+      effectiveLevels = verified
+      if (effectiveEfforts !== null) {
+        effectiveEfforts = Object.fromEntries(
+          Object.entries(effectiveEfforts).filter(([level]) => verified.includes(level)),
+        )
+      }
+    }
     models.push({
       provider,
       id: item.id,
@@ -787,7 +830,7 @@ async function probeOne(ctx, provider, model, signal, metadataOnly = false) {
       reasoning: levels.map(level => ({ level, status: 'declared' })),
     }
   }
-  const levels = candidateReasoningLevels(target, configuredLevels)
+  const levels = candidateReasoningLevels(target, configuredLevels, model)
   const [image, reasoning] = await Promise.all([
     probeImage(target, model, signal),
     probeReasoning(target, model, levels, signal),
