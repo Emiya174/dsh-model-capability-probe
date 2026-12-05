@@ -77,6 +77,8 @@ window.__ModuleLoader__.load({
         'enableModelMissing': 'The model is not present exactly once in the explicit model list; refusing to replace the inherited catalog.',
         'enableInputUnknown': 'The current input modalities cannot be resolved safely; no capability settings were changed.',
         'enableReasoningUnsafe': 'Reasoning levels could not be added safely because the provider wire mapping is unavailable. Existing levels were preserved.',
+        'enableReasoningDisabled': 'Reasoning is disabled in the current provider configuration and was left unchanged. The remaining detected capabilities will still be applied.',
+        'enableConfigChanged': 'The provider configuration changed after detection. Refresh and detect the model again before enabling.',
         'refresh': 'Refresh',
         'updateModels': 'Update model list',
         'updatingModels': 'Updating list',
@@ -135,6 +137,8 @@ window.__ModuleLoader__.load({
         'enableModelMissing': '目标模型未在显式模型列表中恰好出现一次，为避免替换继承目录，已拒绝写入。',
         'enableInputUnknown': '无法安全解析当前输入模态，未写入任何能力设置。',
         'enableReasoningUnsafe': '缺少供应商精确 wire 映射，无法安全新增思考档位；现有档位已保留。',
+        'enableReasoningDisabled': '当前供应商配置已关闭思考档位，未作修改；其余检测到的能力仍会继续写入。',
+        'enableConfigChanged': '检测后供应商配置已变化，请刷新并重新检测该模型后再启用。',
         'refresh': '刷新',
         'updateModels': '更新模型列表',
         'updatingModels': '正在更新列表',
@@ -308,6 +312,14 @@ window.__ModuleLoader__.load({
       return [...new Set(values.filter(value => typeof value === 'string' && value.length > 0))]
     }
 
+    function sameEfforts(left, right) {
+      const leftKeys = Object.keys(left ?? {}).sort()
+      const rightKeys = Object.keys(right ?? {}).sort()
+      if (leftKeys.length !== rightKeys.length) return false
+      return leftKeys.every((key, index) => key === rightKeys[index]
+        && left[key] === right[key])
+    }
+
     function desiredCapabilities(result, isPiAi) {
       const image = result?.image?.status === 'supported' || result?.image?.status === 'declared'
       const reasoning = isPiAi && Array.isArray(result?.reasoning)
@@ -393,12 +405,6 @@ window.__ModuleLoader__.load({
           ...configuredInputs(model),
           ...(Array.isArray(existing[inputField]) ? existing[inputField] : []),
         ])
-        const effectiveEfforts = uniqueValues([
-          ...configuredReasoning(model),
-          ...Object.keys(existing.reasoningEfforts !== null
-            && typeof existing.reasoningEfforts === 'object' && !Array.isArray(existing.reasoningEfforts)
-            ? existing.reasoningEfforts : {}),
-        ])
         let changed = false
         if (desired.image && !effectiveInputs.includes('image')) {
           if (effectiveInputs.length === 0
@@ -408,15 +414,73 @@ window.__ModuleLoader__.load({
           next[inputField] = uniqueValues([...effectiveInputs, 'image'])
           changed = true
         }
-        // reasoningEfforts values are provider wire spellings, not generic level
-        // IDs. Preserve known mappings, but never synthesize `level: level` for
-        // an inherited catalog because that can silently disable other efforts.
-        const missingEfforts = desired.reasoning.filter(level => !effectiveEfforts.includes(level))
+        const currentEfforts = existing.reasoningEfforts
+        const currentEffortsValid = currentEfforts === undefined
+          || (currentEfforts !== null && typeof currentEfforts === 'object' && !Array.isArray(currentEfforts))
+        let changedReasoning = false
+        let reasoningComplete = true
+        let reasoningWarning
+        if (desired.reasoning.length > 0) {
+          // A declared `reasoningEfforts` dict pins every undeclared level to
+          // unsupported, so writing only the levels we add would silently erase
+          // inherited levels. Rebuild the complete effective map instead, and
+          // refuse the reasoning write when any effective wire is unknown.
+          const effectiveMap = model?.configuredReasoningEfforts
+          const mapKnown = effectiveMap !== null && typeof effectiveMap === 'object'
+            && !Array.isArray(effectiveMap)
+          const unresolvedEfforts = []
+          const nextEfforts = {}
+          if (!mapKnown) {
+            unresolvedEfforts.push(...desired.reasoning)
+          } else {
+            for (const [level, wire] of Object.entries(effectiveMap)) {
+              if (wire === null) {
+                if (level === 'off') nextEfforts[level] = null
+                else unresolvedEfforts.push(level)
+              } else if (typeof wire === 'string' && wire.length > 0) {
+                nextEfforts[level] = wire
+              } else {
+                unresolvedEfforts.push(level)
+              }
+            }
+            const declaredEfforts = model?.declaredReasoningEfforts !== null
+              && typeof model?.declaredReasoningEfforts === 'object'
+              && !Array.isArray(model.declaredReasoningEfforts)
+              ? model.declaredReasoningEfforts : {}
+            for (const level of desired.reasoning) {
+              if (Object.prototype.hasOwnProperty.call(nextEfforts, level)) continue
+              const wire = declaredEfforts[level]
+              if (typeof wire === 'string' && wire.length > 0 && wire.length <= 64
+                && !/[\u0000-\u001f\u007f]/u.test(wire)) {
+                nextEfforts[level] = wire
+              } else {
+                unresolvedEfforts.push(level)
+              }
+            }
+          }
+          if (currentEfforts === false) {
+            // `reasoningEfforts: false` is a valid, explicit opt-out. Respect it
+            // and still allow an independently safe image write to proceed.
+            reasoningComplete = false
+            reasoningWarning = 'enableReasoningDisabled'
+          } else if (unresolvedEfforts.length === 0) {
+            if (!currentEffortsValid) throw capabilityConfigError('enableReasoningUnsafe')
+            const alreadyEffective = desired.reasoning.every(level =>
+              Object.prototype.hasOwnProperty.call(effectiveMap ?? {}, level))
+            if (!alreadyEffective && !sameEfforts(nextEfforts, currentEfforts ?? {})) {
+              next.reasoningEfforts = nextEfforts
+              changedReasoning = true
+            }
+          } else {
+            reasoningComplete = false
+            reasoningWarning = 'enableReasoningUnsafe'
+          }
+        }
         return {
           next,
-          changed,
-          complete: missingEfforts.length === 0,
-          warning: missingEfforts.length > 0 ? 'enableReasoningUnsafe' : undefined,
+          changed: changed || changedReasoning,
+          complete: reasoningComplete,
+          warning: reasoningWarning,
         }
       }
 
@@ -563,6 +627,14 @@ window.__ModuleLoader__.load({
         return payload.value
       }
 
+      const loadCurrentModel = async (id) => {
+        const response = await fetch(`api/model-capability?provider=${encodeURIComponent(providerId)}`)
+        const payload = await response.json()
+        if (payload?.ok !== true) throw new Error(payload?.error?.message ?? 'models failed')
+        const loaded = Array.isArray(payload.value?.models) ? payload.value.models : []
+        return loaded.find(candidate => candidate?.id === id) ?? null
+      }
+
       const enableModel = async (model, result) => {
         const settingsApi = ProviderCapabilityPanel.settings
         if (settingsApi === undefined || settingsApi === null || typeof settingsApi.mutate !== 'function') {
@@ -580,9 +652,17 @@ window.__ModuleLoader__.load({
             const nsView = namespaces.find(item => item !== null && typeof item === 'object' && item.ns === settingsNs)
             if (!nsView) throw new Error(`settings namespace ${settingsNs} not found`)
             const config = JSON.parse(JSON.stringify(nsView.value ?? {}))
+            // Re-read the model descriptor at write time so an endpoint,
+            // credential, protocol, or reasoning-map change between detection
+            // and enabling cannot persist a stale wire mapping.
+            const currentModel = await loadCurrentModel(model.id)
+            if (currentModel === null || currentModel.fingerprint !== model.fingerprint
+              || !resultMatchesModel(result, currentModel)) {
+              throw new Error(label('enableConfigChanged'))
+            }
             let plan
             try {
-              plan = planCapabilityWrite(config, settingsPath, isPiAi, model, result)
+              plan = planCapabilityWrite(config, settingsPath, isPiAi, currentModel, result)
             } catch (exception) {
               if (typeof exception?.code === 'string' && exception.code.startsWith('enable')) {
                 throw new Error(label(exception.code))

@@ -20,6 +20,7 @@ const CACHE_SCHEMA = 2
 const CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000
 const CACHE = new Map()
 const META_CACHE = new Map()
+const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
 
 /**
  * A 256x256 PNG: white background with a centered red square. Small enough for
@@ -78,6 +79,7 @@ function probeFingerprint(provider, model, target) {
     baseURL: trimBase(target.baseURL),
     headers: normalizedHeaders(target.headers),
     apiKey: target.apiKey ?? null,
+    reasoning: target.reasoning ?? null,
     thinkingLevelMap: target.thinkingLevelMap ?? null,
   }))
   return `v${CACHE_SCHEMA}:${opaque.slice(0, 32)}`
@@ -108,6 +110,35 @@ function cachedMetadata(key) {
 function storeMetadata(key, value) {
   META_CACHE.set(key, { savedAt: Date.now(), value })
   return value
+}
+
+/**
+ * Translate a resolved pi-ai model's reasoning capability into the exact map a
+ * settings write would need in order to preserve every currently supported
+ * level. A declared `reasoningEfforts` dict pins undeclared levels to
+ * unsupported, so callers must write the whole effective map rather than only
+ * the levels they add.
+ * @param {object|undefined} modelDef - materialized pi-ai model descriptor.
+ * @returns {Record<string, string|null>|null} level-to-wire map, or null when unknown.
+ */
+function effectiveReasoningEfforts(modelDef) {
+  if (modelDef === undefined || modelDef === null || typeof modelDef !== 'object') return null
+  if (modelDef.reasoning === undefined) return null
+  if (modelDef.reasoning !== true) return { off: null }
+  const map = {}
+  const declared = modelDef.thinkingLevelMap !== null && typeof modelDef.thinkingLevelMap === 'object'
+    ? modelDef.thinkingLevelMap : {}
+  for (const level of THINKING_LEVELS) {
+    const mapped = declared[level]
+    if (mapped === null) continue
+    if (level === 'off') {
+      map.off = typeof mapped === 'string' && mapped.length > 0 ? mapped : null
+      continue
+    }
+    if ((level === 'xhigh' || level === 'max') && mapped === undefined) continue
+    map[level] = typeof mapped === 'string' && mapped.length > 0 ? mapped : level
+  }
+  return map
 }
 
 function messagesRoot(baseURL) {
@@ -172,6 +203,7 @@ async function resolveProbeTarget(adapter, provider, model) {
       baseURL,
       headers: normalizeHeaders(profile.headers),
       apiKey,
+      reasoning: modelDef?.reasoning === true,
       thinkingLevelMap: modelDef?.thinkingLevelMap,
     }
   }
@@ -291,17 +323,57 @@ function metadataOfItem(item) {
     ?? item.input_modalities
     ?? item.architecture?.input_modalities
     ?? item.inputModalities
-  const levels = item.reasoning_levels
-    ?? (Array.isArray(item.supported_reasoning_levels)
-      ? item.supported_reasoning_levels.map(entry => entry?.effort).filter(Boolean)
-      : undefined)
-  const normalizedLevels = Array.isArray(levels)
-    ? levels.map(level => level === 'none' ? 'off' : level)
-      .filter(level => ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(level))
-    : []
+  const levels = []
+  const structuredWires = new Map()
+  const fallbackWires = new Map()
+  const structuredConflicts = new Set()
+  const fallbackConflicts = new Set()
+  const addEffort = (normalizedValue, wireValue, source = 'structured') => {
+    const normalized = normalizedValue === 'none' ? 'off' : normalizedValue
+    if (!['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(normalized)) return
+    if (!levels.includes(normalized)) levels.push(normalized)
+    if (typeof wireValue !== 'string' || wireValue.length === 0 || wireValue.length > 64
+      || /[\u0000-\u001f\u007f]/u.test(wireValue)) return
+    // A level must have one exact wire spelling within its source tier.
+    // Conflicting declarations are ambiguous, so drop the mapping and let the
+    // write path fail closed rather than choosing whichever arrived first.
+    const wires = source === 'fallback' ? fallbackWires : structuredWires
+    const conflicts = source === 'fallback' ? fallbackConflicts : structuredConflicts
+    if (conflicts.has(normalized)) return
+    if (wires.has(normalized)) {
+      if (wires.get(normalized) !== wireValue) {
+        conflicts.add(normalized)
+        wires.delete(normalized)
+      }
+      return
+    }
+    wires.set(normalized, wireValue)
+  }
+  if (Array.isArray(item.supported_reasoning_levels)) {
+    for (const entry of item.supported_reasoning_levels) {
+      if (typeof entry === 'string') addEffort(entry, entry, 'structured')
+      else if (entry !== null && typeof entry === 'object') {
+        const wire = entry.effort ?? entry.value ?? entry.id
+        const normalized = entry.level ?? entry.name ?? wire
+        addEffort(normalized, wire, 'structured')
+      }
+    }
+  }
+  if (Array.isArray(item.reasoning_levels)) {
+    for (const level of item.reasoning_levels) addEffort(level, level, 'fallback')
+  }
+  const reasoningEfforts = {}
+  for (const [level, wire] of structuredWires) {
+    if (!structuredConflicts.has(level)) reasoningEfforts[level] = wire
+  }
+  for (const [level, wire] of fallbackWires) {
+    if (!structuredConflicts.has(level) && !fallbackConflicts.has(level)
+      && reasoningEfforts[level] === undefined) reasoningEfforts[level] = wire
+  }
   return {
     inputModalities: Array.isArray(input) ? input.filter(value => typeof value === 'string') : undefined,
-    reasoningLevels: [...new Set(normalizedLevels)],
+    reasoningLevels: levels,
+    reasoningEfforts,
   }
 }
 
@@ -565,6 +637,7 @@ function reasoningBody(target, model, level) {
 
 function candidateReasoningLevels(target, declared) {
   if (target.kind === 'deepseek') return ['off', 'low', 'high', 'max']
+  if (target.kind === 'pi-ai' && target.reasoning === false) return ['off']
   const order = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
   const map = target.thinkingLevelMap
   if (map !== null && typeof map === 'object') {
@@ -647,23 +720,31 @@ async function modelsFor(ctx, provider, refresh) {
     let fingerprint = null
     let liveProbeRequests = null
     let cached = null
+    let effectiveEfforts = null
+    let reasoningSupported = null
     try {
       const target = await resolveProbeTarget(adapter, provider, item.id)
       fingerprint = probeFingerprint(provider, item.id, target)
       liveProbeRequests = 1 + candidateReasoningLevels(target, configuredLevels).length
       cached = cachedResult(`${fingerprint}\u0000${provider}\u0000${item.id}`)
+      effectiveEfforts = target.kind === 'pi-ai' ? effectiveReasoningEfforts(target) : null
+      reasoningSupported = target.kind === 'pi-ai' ? target.reasoning === true : null
     } catch {
       // A listed model can remain visible even when its endpoint is incomplete.
       // The live probe reports the actionable resolution error.
     }
+    const effectiveLevels = effectiveEfforts !== null ? Object.keys(effectiveEfforts) : configuredLevels
     models.push({
       provider,
       id: item.id,
       name: info.name ?? item.name ?? item.id,
       inputModalities: meta?.inputModalities ?? info.inputModalities ?? null,
-      reasoningLevels: meta?.reasoningLevels?.length ? meta.reasoningLevels : configuredLevels,
+      reasoningLevels: meta?.reasoningLevels?.length ? meta.reasoningLevels : effectiveLevels,
       configuredInputModalities: info.inputModalities ?? null,
-      configuredReasoningLevels: configuredLevels,
+      configuredReasoningLevels: effectiveLevels,
+      configuredReasoning: reasoningSupported,
+      configuredReasoningEfforts: effectiveEfforts,
+      declaredReasoningEfforts: meta?.reasoningEfforts ?? null,
       metadata: meta,
       fingerprint,
       liveProbeRequests,

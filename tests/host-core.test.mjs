@@ -10,7 +10,7 @@ const instrumented = original
   .replace("import { createHash } from 'node:crypto'", '')
   .replaceAll('export const ', 'const ')
   .replace('export function apply', 'function apply')
-  + '\nglobalThis.__hostTest = { CACHE_TTL_MS, META_CACHE, cachedMetadata, storeMetadata, metadataFor, mappedReasoningLevel, reasoningBody, candidateReasoningLevels }\n'
+  + '\nglobalThis.__hostTest = { CACHE_TTL_MS, META_CACHE, cachedMetadata, storeMetadata, metadataOfItem, metadataFor, mappedReasoningLevel, reasoningBody, candidateReasoningLevels, effectiveReasoningEfforts }\n'
 
 const context = {
   AbortSignal,
@@ -68,6 +68,21 @@ test('reasoning probes preserve normalized UI levels but send exact provider wir
   assert.equal(google.generationConfig.thinkingConfig.thinkingBudget, 8192)
 })
 
+test('provider metadata retains exact reasoning wire mappings', () => {
+  const metadata = core.metadataOfItem({
+    modalities: { input: ['text', 'image'] },
+    reasoning_levels: ['low', 'high', 'max'],
+    supported_reasoning_levels: [
+      { level: 'low', effort: 'provider-low-v2' },
+      { level: 'high', effort: 'provider-high-v2' },
+    ],
+  })
+  assert.deepEqual(Array.from(metadata.reasoningLevels), ['low', 'high', 'max'])
+  assert.equal(metadata.reasoningEfforts.low, 'provider-low-v2')
+  assert.equal(metadata.reasoningEfforts.high, 'provider-high-v2')
+  assert.equal(metadata.reasoningEfforts.max, 'max')
+})
+
 test('metadata cache uses an absolute TTL and does not refresh on reads', () => {
   core.META_CACHE.clear()
   const value = new Map([['vendor/model-a', { inputModalities: ['text'] }]])
@@ -79,6 +94,32 @@ test('metadata cache uses an absolute TTL and does not refresh on reads', () => 
   core.META_CACHE.get('key').savedAt = Date.now() - core.CACHE_TTL_MS - 1
   assert.equal(core.cachedMetadata('key'), null)
   assert.equal(core.META_CACHE.has('key'), false)
+})
+
+test('effective inherited reasoning maps preserve every supported level', () => {
+  assert.deepEqual({ ...core.effectiveReasoningEfforts({
+    reasoning: true,
+    thinkingLevelMap: { minimal: null, high: 'wire-high' },
+  }) }, {
+    off: null,
+    low: 'low',
+    medium: 'medium',
+    high: 'wire-high',
+  })
+  assert.deepEqual({ ...core.effectiveReasoningEfforts({ reasoning: false }) }, { off: null })
+  assert.equal(core.effectiveReasoningEfforts(undefined), null)
+})
+
+test('conflicting reasoning declarations fail closed instead of picking one', () => {
+  const metadata = core.metadataOfItem({
+    supported_reasoning_levels: [
+      { level: 'low', effort: 'wire-low-a' },
+      { level: 'low', effort: 'wire-low-b' },
+    ],
+    reasoning_levels: ['low', 'high'],
+  })
+  assert.equal('low' in metadata.reasoningEfforts, false)
+  assert.equal(metadata.reasoningEfforts.high, 'high')
 })
 
 test('transient or malformed metadata responses are never negative-cached', async () => {

@@ -30,7 +30,9 @@ const model = (overrides = {}) => ({
   id: 'vendor/model-a',
   fingerprint: 'fp-a',
   configuredInputModalities: ['text'],
-  configuredReasoningLevels: ['high'],
+  configuredReasoningLevels: ['off', 'high'],
+  configuredReasoning: true,
+  configuredReasoningEfforts: { off: null, high: 'high' },
   ...overrides,
 })
 const result = (overrides = {}) => ({
@@ -58,7 +60,11 @@ test('catalog mode writes one override and preserves sibling overrides', () => {
 
 test('missing provider reasoning mapping is never synthesized', () => {
   const config = { profiles: { wb: {} } }
-  const unresolved = model({ configuredReasoningLevels: [] })
+  const unresolved = model({
+    configuredReasoningLevels: ['off'],
+    configuredReasoning: false,
+    configuredReasoningEfforts: { off: null },
+  })
   const plan = core.planCapabilityWrite(config, ['profiles', 'wb'], true, unresolved, result())
   assert.equal(plan.changed, true)
   assert.equal(plan.complete, false)
@@ -66,6 +72,160 @@ test('missing provider reasoning mapping is never synthesized', () => {
   assert.deepEqual(plan.value['vendor/model-a'], { input: ['text', 'image'] })
   assert.equal('reasoningEfforts' in plan.value['vendor/model-a'], false)
 })
+
+test('provider-declared exact reasoning mappings are added without guessing', () => {
+  const config = { profiles: { wb: { models: [{ id: 'vendor/model-a', input: ['text', 'image'] }] } } }
+  const unresolved = model({
+    configuredInputModalities: ['text', 'image'],
+    configuredReasoningLevels: ['off'],
+    configuredReasoning: false,
+    configuredReasoningEfforts: { off: null },
+    declaredReasoningEfforts: { low: 'provider-low-v2', high: 'provider-high-v2' },
+  })
+  const detected = result({
+    reasoning: [
+      { level: 'low', status: 'declared' },
+      { level: 'high', status: 'declared' },
+    ],
+  })
+  const plan = core.planCapabilityWrite(config, ['profiles', 'wb'], true, unresolved, detected)
+  assert.equal(plan.changed, true)
+  assert.equal(plan.complete, true)
+  assert.deepEqual(plan.value[0].reasoningEfforts, {
+    off: null,
+    low: 'provider-low-v2',
+    high: 'provider-high-v2',
+  })
+})
+
+test('explicit reasoning opt-out still allows a safe image write', () => {
+  const config = {
+    profiles: {
+      wb: {
+        models: [{ id: 'vendor/model-a', input: ['text'], reasoningEfforts: false }],
+      },
+    },
+  }
+  const optedOut = model({
+    configuredInputModalities: ['text'],
+    configuredReasoningLevels: ['off'],
+    configuredReasoning: false,
+    configuredReasoningEfforts: { off: null },
+    declaredReasoningEfforts: { high: 'provider-high-v2' },
+  })
+  const detected = result({
+    image: { status: 'declared' },
+    reasoning: [{ level: 'high', status: 'declared' }],
+  })
+  const plan = core.planCapabilityWrite(config, ['profiles', 'wb'], true, optedOut, detected)
+  assert.equal(plan.changed, true)
+  assert.equal(plan.complete, false)
+  assert.equal(plan.warning, 'enableReasoningDisabled')
+  assert.deepEqual(plan.value[0].input, ['text', 'image'])
+  assert.equal(plan.value[0].reasoningEfforts, false)
+})
+
+test('inherited override opt-out still allows a safe image write', () => {
+  const config = {
+    profiles: {
+      wb: {
+        modelOverrides: {
+          'vendor/model-a': { reasoningEfforts: false },
+          sibling: { compat: { foo: true } },
+        },
+      },
+    },
+  }
+  const optedOut = model({
+    configuredInputModalities: ['text'],
+    configuredReasoningLevels: ['off'],
+    configuredReasoning: false,
+    configuredReasoningEfforts: { off: null },
+    declaredReasoningEfforts: { high: 'provider-high-v2' },
+  })
+  const detected = result({
+    image: { status: 'declared' },
+    reasoning: [{ level: 'high', status: 'declared' }],
+  })
+  const plan = core.planCapabilityWrite(config, ['profiles', 'wb'], true, optedOut, detected)
+  assert.equal(plan.changed, true)
+  assert.equal(plan.complete, false)
+  assert.equal(plan.warning, 'enableReasoningDisabled')
+  assert.deepEqual(plan.value['vendor/model-a'].input, ['text', 'image'])
+  assert.equal(plan.value['vendor/model-a'].reasoningEfforts, false)
+  assert.deepEqual(plan.value.sibling, { compat: { foo: true } })
+})
+
+test('adding one level rebuilds the complete inherited map instead of erasing levels', () => {
+  const config = { profiles: { wb: { models: [{ id: 'vendor/model-a' }] } } }
+  const inherited = model({
+    configuredInputModalities: ['text', 'image'],
+    configuredReasoningLevels: ['off', 'low', 'medium', 'high'],
+    configuredReasoningEfforts: {
+      off: null,
+      low: 'wire-low',
+      medium: 'wire-medium',
+      high: 'wire-high',
+    },
+    declaredReasoningEfforts: { xhigh: 'wire-xhigh' },
+  })
+  const detected = result({
+    image: { status: 'declared' },
+    reasoning: [
+      { level: 'low', status: 'declared' },
+      { level: 'medium', status: 'declared' },
+      { level: 'high', status: 'declared' },
+      { level: 'xhigh', status: 'declared' },
+    ],
+  })
+  const plan = core.planCapabilityWrite(config, ['profiles', 'wb'], true, inherited, detected)
+  assert.equal(plan.changed, true)
+  assert.equal(plan.complete, true)
+  assert.deepEqual(plan.value[0].reasoningEfforts, {
+    off: null,
+    low: 'wire-low',
+    medium: 'wire-medium',
+    high: 'wire-high',
+    xhigh: 'wire-xhigh',
+  })
+})
+
+test('declared off is never dropped from a complete reasoning map', () => {
+  const config = { profiles: { wb: { models: [{ id: 'vendor/model-a' }] } } }
+  const inherited = model({
+    configuredInputModalities: ['text', 'image'],
+    configuredReasoningLevels: ['off', 'high'],
+    configuredReasoningEfforts: { off: null, high: 'wire-high' },
+    declaredReasoningEfforts: { low: 'wire-low' },
+  })
+  const detected = result({
+    reasoning: [
+      { level: 'low', status: 'declared' },
+      { level: 'high', status: 'declared' },
+    ],
+  })
+  const plan = core.planCapabilityWrite(config, ['profiles', 'wb'], true, inherited, detected)
+  assert.deepEqual(plan.value[0].reasoningEfforts, {
+    off: null,
+    low: 'wire-low',
+    high: 'wire-high',
+  })
+})
+
+test('unknown inherited wire mapping refuses the reasoning write', () => {
+  const config = { profiles: { wb: { models: [{ id: 'vendor/model-a' }] } } }
+  const unknown = model({
+    configuredInputModalities: ['text'],
+    configuredReasoningLevels: ['off', 'high'],
+    configuredReasoningEfforts: null,
+    declaredReasoningEfforts: { high: 'wire-high' },
+  })
+  const plan = core.planCapabilityWrite(config, ['profiles', 'wb'], true, unknown, result())
+  assert.equal(plan.complete, false)
+  assert.equal(plan.warning, 'enableReasoningUnsafe')
+  assert.equal('reasoningEfforts' in plan.value[0], false)
+})
+
 
 test('explicit mode preserves order, unknown fields, and exact wire mappings', () => {
   const first = {
