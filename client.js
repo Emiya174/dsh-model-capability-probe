@@ -63,6 +63,15 @@ window.__ModuleLoader__.load({
         'enableFailed': 'Enable failed',
         'enableHint': 'Enable writes detected capabilities into this provider configuration.',
         'refresh': 'Refresh',
+        'updateModels': 'Update model list',
+        'updatingModels': 'Updating list',
+        'updateModelsDone': 'Provider returned {found}; added {added}, kept {kept}.',
+        'updateModelsCurrent': 'Model list is already up to date ({found} advertised).',
+        'updateModelsEmpty': 'The provider returned no models; the configured list was left unchanged.',
+        'updateModelsHint': 'Fetch the provider model directory and add new IDs without overwriting existing settings. If live auto-detect is enabled, new models may consume tokens.',
+        'updateModelsFailed': 'Model-list update failed',
+        'updateModelsOverrides': 'This provider uses modelOverrides; converting its catalog to a fixed models list would be unsafe, so no changes were made.',
+        'updateModelsInvalidConfig': 'The current models setting is not a list; no changes were made.',
         'testing': 'Testing',
         'models': 'models',
         'image': 'Image',
@@ -99,6 +108,15 @@ window.__ModuleLoader__.load({
         'enableFailed': '启用失败',
         'enableHint': '启用会把检测到的能力写入当前供应商配置。',
         'refresh': '刷新',
+        'updateModels': '更新模型列表',
+        'updatingModels': '正在更新列表',
+        'updateModelsDone': '供应商返回 {found} 个模型；新增 {added} 个，保留 {kept} 个。',
+        'updateModelsCurrent': '模型列表已是最新（供应商返回 {found} 个）。',
+        'updateModelsEmpty': '供应商未返回模型，已保留当前配置。',
+        'updateModelsHint': '从供应商目录获取模型，仅按 ID 添加新模型，不覆盖现有配置；若开启真实自动检测，新模型可能消耗 token。',
+        'updateModelsFailed': '更新模型列表失败',
+        'updateModelsOverrides': '该供应商使用 modelOverrides；转换成固定 models 列表可能破坏目录继承，因此未作修改。',
+        'updateModelsInvalidConfig': '当前 models 配置不是列表，因此未作修改。',
         'testing': '检测中',
         'models': '个模型',
         'image': '图片',
@@ -235,6 +253,18 @@ window.__ModuleLoader__.load({
       return [...new Set(values.filter(value => typeof value === 'string' && value.length > 0))]
     }
 
+    function adoptDiscoveredModel(candidate, isPiAi) {
+      const entry = { id: candidate.id }
+      if (typeof candidate.name === 'string' && candidate.name.length > 0) entry.name = candidate.name
+      if (typeof candidate.contextWindow === 'number' && candidate.contextWindow > 0) entry.contextWindow = candidate.contextWindow
+      if (typeof candidate.maxTokens === 'number' && candidate.maxTokens > 0) entry.maxTokens = candidate.maxTokens
+      const modalities = Array.isArray(candidate.inputModalities)
+        ? uniqueValues(candidate.inputModalities).filter(modality => modality === 'text' || modality === 'image')
+        : []
+      if (modalities.length > 0) entry[isPiAi ? 'input' : 'inputModalities'] = modalities
+      return entry
+    }
+
     // Settings writes from different provider cards share one namespace. Keep
     // them in one promise chain so two cards cannot race each other's revision
     // and produce a settings/conflict that looks like a probe failure.
@@ -281,12 +311,16 @@ window.__ModuleLoader__.load({
       const [metadataOnly, setMetadataOnly] = React.useState(readMetadataOnly)
       const [enabling, setEnabling] = React.useState(false)
       const [enableMessage, setEnableMessage] = React.useState('')
+      const [updatingModels, setUpdatingModels] = React.useState(false)
+      const [updateMessage, setUpdateMessage] = React.useState('')
       const mounted = React.useRef(true)
       const runningRef = React.useRef(false)
       const autoRef = React.useRef(auto)
       const autoEnableRef = React.useRef(autoEnable)
       const metadataOnlyRef = React.useRef(metadataOnly)
       const resultsRef = React.useRef(results)
+      const updatingModelsRef = React.useRef(false)
+      const loadSequenceRef = React.useRef(0)
       const loadModelsRef = React.useRef(null)
 
       React.useEffect(() => () => { mounted.current = false }, [])
@@ -390,6 +424,97 @@ window.__ModuleLoader__.load({
           }
           throw new Error('settings conflict')
         })
+      }
+
+      const updateModelList = async () => {
+        if (runningRef.current || enabling || updatingModelsRef.current) return
+        const settingsApi = ProviderCapabilityPanel.settings
+        const llmApi = ProviderCapabilityPanel.llm
+        const settingsNs = provider?.settingsNs
+        if (!settingsNs || settingsApi === undefined || llmApi === undefined
+          || typeof settingsApi.describe !== 'function' || typeof settingsApi.mutate !== 'function'
+          || typeof llmApi.discoverModels !== 'function') {
+          setUpdateMessage(`${label('updateModelsFailed')}: DSH remote unavailable`)
+          return
+        }
+        updatingModelsRef.current = true
+        loadSequenceRef.current += 1
+        setUpdatingModels(true)
+        setUpdateMessage('')
+        setError('')
+        try {
+          const settingsPath = Array.isArray(provider?.settingsPath) ? provider.settingsPath.slice() : []
+          const modelPath = [...settingsPath, 'models']
+          const isPiAi = settingsNs === 'llm-pi-ai' || String(settingsNs).includes('pi-ai')
+          const outcome = await queueSettingsWrite(async () => {
+            for (let attempt = 0; attempt < 2; attempt += 1) {
+              const described = await settingsApi.describe()
+              if (described?.ok !== true) throw new Error(described?.error?.message ?? 'settings read failed')
+              const namespaces = Array.isArray(described.value?.namespaces) ? described.value.namespaces : []
+              const nsView = namespaces.find(item => item !== null && typeof item === 'object' && item.ns === settingsNs)
+              if (!nsView) throw new Error(`settings namespace ${settingsNs} not found`)
+              const config = JSON.parse(JSON.stringify(nsView.value ?? {}))
+              const profileConfig = getPath(config, settingsPath)
+              const overrides = profileConfig?.modelOverrides
+              if (overrides !== null && typeof overrides === 'object' && !Array.isArray(overrides)
+                && Object.keys(overrides).length > 0) {
+                throw new Error(label('updateModelsOverrides'))
+              }
+              const current = getPath(config, modelPath)
+              if (current !== undefined && !Array.isArray(current)) {
+                throw new Error(label('updateModelsInvalidConfig'))
+              }
+              const entries = Array.isArray(current) ? current.slice() : []
+              const baseURL = typeof profileConfig?.baseURL === 'string' && profileConfig.baseURL.length > 0
+                ? profileConfig.baseURL
+                : typeof provider?.defaultBaseURL === 'string' && provider.defaultBaseURL.length > 0 ? provider.defaultBaseURL : undefined
+              const api = typeof profileConfig?.api === 'string' && profileConfig.api.length > 0 ? profileConfig.api : undefined
+              const discovery = await llmApi.discoverModels(settingsNs, {
+                provider: providerId,
+                ...(baseURL === undefined ? {} : { baseURL }),
+                ...(api === undefined ? {} : { api }),
+              })
+              if (discovery?.ok !== true) throw new Error(discovery?.error?.message ?? 'model discovery refused')
+              const candidates = [...new Map((Array.isArray(discovery.value) ? discovery.value : [])
+                .filter(item => item !== null && typeof item === 'object'
+                  && typeof item.id === 'string' && item.id.length > 0)
+                .map(item => [item.id, item])).values()]
+              if (candidates.length === 0) return { empty: true, found: 0, added: 0, kept: entries.length }
+              const existingIds = new Set(entries
+                .filter(item => item !== null && typeof item === 'object' && typeof item.id === 'string')
+                .map(item => item.id))
+              const additions = candidates
+                .filter(candidate => !existingIds.has(candidate.id))
+                .map(candidate => adoptDiscoveredModel(candidate, isPiAi))
+              if (additions.length === 0) {
+                return { empty: false, found: candidates.length, added: 0, kept: entries.length }
+              }
+              const response = await settingsApi.mutate(settingsNs, [{
+                op: 'set',
+                path: modelPath,
+                value: [...entries, ...additions],
+              }], nsView.revision)
+              if (response?.ok === true) {
+                return { empty: false, found: candidates.length, added: additions.length, kept: entries.length }
+              }
+              if (response?.error?.code === 'settings/conflict' && attempt === 0) continue
+              throw new Error(response?.error?.message ?? 'settings write refused')
+            }
+            throw new Error('settings conflict')
+          })
+          setUpdateMessage(outcome.empty
+            ? label('updateModelsEmpty')
+            : outcome.added > 0 ? label('updateModelsDone', outcome) : label('updateModelsCurrent', outcome))
+          if (outcome.added > 0) {
+            await new Promise(resolve => setTimeout(resolve, 120))
+            await loadModelsRef.current?.(false, false, true)
+          }
+        } catch (exception) {
+          if (mounted.current) setUpdateMessage(`${label('updateModelsFailed')}: ${String(exception?.message ?? exception)}`)
+        } finally {
+          updatingModelsRef.current = false
+          if (mounted.current) setUpdatingModels(false)
+        }
       }
 
       const runModels = async (list, options = {}) => {
@@ -502,8 +627,9 @@ window.__ModuleLoader__.load({
         }
       }
 
-      const loadModels = async (refresh, quiet = false) => {
+      const loadModels = async (refresh, quiet = false, suppressAuto = false) => {
         if (providerId === undefined || providerId === null || providerId === '') return
+        const loadSequence = ++loadSequenceRef.current
         if (!quiet) setLoading(true)
         setError('')
         if (refresh) {
@@ -515,6 +641,7 @@ window.__ModuleLoader__.load({
           const response = await fetch(`api/model-capability?provider=${encodeURIComponent(providerId)}${refresh ? '&refresh=1' : ''}`)
           const payload = await response.json()
           if (payload?.ok !== true) throw new Error(payload?.error?.message ?? 'models failed')
+          if (loadSequence !== loadSequenceRef.current) return
           const loaded = Array.isArray(payload.value?.models) ? payload.value.models : []
           const cached = {}
           for (const model of loaded) if (model.cached) cached[model.id] = model.cached
@@ -530,12 +657,12 @@ window.__ModuleLoader__.load({
           setModels(loaded)
           resultsRef.current = merged
           setResults(merged)
-          if (autoRef.current && !runningRef.current) {
+          if (!suppressAuto && autoRef.current && !runningRef.current) {
             const missing = loaded.filter(model => resultsRef.current[model.id] === undefined)
             if (missing.length > 0) void runModels(missing)
           }
         } catch (exception) {
-          if (mounted.current) setError(String(exception?.message ?? exception))
+          if (mounted.current && loadSequence === loadSequenceRef.current) setError(String(exception?.message ?? exception))
         } finally {
           if (mounted.current && !quiet) setLoading(false)
         }
@@ -549,7 +676,7 @@ window.__ModuleLoader__.load({
 
       React.useEffect(() => {
         const timer = setInterval(() => {
-          if (document.visibilityState !== 'hidden') void loadModelsRef.current?.(false, true)
+          if (document.visibilityState !== 'hidden' && !updatingModelsRef.current) void loadModelsRef.current?.(false, true)
         }, 10_000)
         return () => clearInterval(timer)
       }, [])
@@ -588,8 +715,8 @@ window.__ModuleLoader__.load({
         background: 'transparent',
         color: 'inherit',
         font: 'inherit',
-        cursor: running || loading || enabling ? 'default' : 'pointer',
-        opacity: running || loading || enabling ? 0.55 : 1,
+        cursor: running || loading || enabling || updatingModels ? 'default' : 'pointer',
+        opacity: running || loading || enabling || updatingModels ? 0.55 : 1,
       }
       const primaryStyle = {
         ...buttonStyle,
@@ -656,14 +783,14 @@ window.__ModuleLoader__.load({
             React.createElement('button', {
               type: 'button',
               style: { ...buttonStyle, padding: '2px 7px', fontSize: '11px' },
-              disabled: running || loading || enabling,
+              disabled: running || loading || enabling || updatingModels,
               onClick: () => { void runModels([model]) },
             }, label('runOne')),
             React.createElement('button', {
               type: 'button',
               style: { ...buttonStyle, padding: '2px 7px', fontSize: '11px' },
               title: label('enableHint'),
-              disabled: running || loading || enabling || result === undefined || result?.error !== undefined || result?.enabledAt !== undefined,
+              disabled: running || loading || enabling || updatingModels || result === undefined || result?.error !== undefined || result?.enabledAt !== undefined,
               onClick: () => { void enableOne(model) },
             }, enabling ? label('enabling') : label('enable'))))
       })
@@ -719,21 +846,28 @@ window.__ModuleLoader__.load({
               }),
               label('autoEnable')),
             React.createElement('button', {
-              type: 'button', style: primaryStyle, disabled: running || loading || models.length === 0,
+              type: 'button', style: primaryStyle, disabled: running || loading || enabling || updatingModels || models.length === 0,
               onClick: () => { void runModels(models.filter(model => results[model.id] === undefined)) },
             }, running ? label('testing') : label('runAll')),
             React.createElement('button', {
-              type: 'button', style: buttonStyle, disabled: running || loading || enabling || models.length === 0,
+              type: 'button', style: buttonStyle, disabled: running || loading || enabling || updatingModels || models.length === 0,
               onClick: () => { void enableAll() },
             }, enabling ? label('enabling') : label('enableAll')),
             React.createElement('button', {
-              type: 'button', style: buttonStyle, disabled: running || loading,
+              type: 'button', style: buttonStyle, title: label('updateModelsHint'),
+              disabled: running || loading || enabling || updatingModels || !configured || !keyConfigured,
+              onClick: () => { void updateModelList() },
+            }, updatingModels ? label('updatingModels') : label('updateModels')),
+            React.createElement('button', {
+              type: 'button', style: buttonStyle, disabled: running || loading || enabling || updatingModels,
               onClick: () => { void loadModels(true) },
             }, label('refresh')))),
         React.createElement('div', { style: hintStyle }, label('subtitle')),
         loading ? React.createElement('div', { style: { ...hintStyle, marginTop: '6px' } }, label('testing')) : null,
+        updatingModels ? React.createElement('div', { style: { ...hintStyle, marginTop: '6px' } }, label('updatingModels')) : null,
         running && progress ? React.createElement('div', { style: { ...hintStyle, marginTop: '6px' } }, label('progress', { done: progress.done + 1, total: progress.total, model: progress.model })) : null,
         error ? React.createElement('div', { role: 'alert', style: { ...hintStyle, marginTop: '6px', color: 'var(--dsw-alias-state-error-primary, #b91c1c)' } }, error) : null,
+        updateMessage ? React.createElement('div', { role: 'status', style: { ...hintStyle, marginTop: '6px' } }, updateMessage) : null,
         enableMessage ? React.createElement('div', { role: 'status', style: { ...hintStyle, marginTop: '6px' } }, enableMessage) : null,
         !configured || !keyConfigured
           ? React.createElement('div', { style: { ...hintStyle, marginTop: '6px' } }, label('needKey'))
@@ -743,12 +877,13 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots', 'locale', 'remote', 'remote.settings'],
+      inject: ['slots', 'locale', 'remote', 'remote.settings', 'remote.llm'],
       apply(ctx) {
         ctx.effect(() => ctx.locale.register(NS, dictionaries), 'model-capability: dictionaries')
         const t = ctx.locale.bind(NS)
         ProviderCapabilityPanel.translator = t
         ProviderCapabilityPanel.settings = ctx.remote.settings
+        ProviderCapabilityPanel.llm = ctx.remote.llm
         // The Models page declares this slot as keyed by provider settingsNs.
         // Register the adapter families this build serves; a provider card for
         // any other namespace simply shows no probe panel.

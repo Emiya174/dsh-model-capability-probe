@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-model-capability-probe",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "Probe image input and reasoning-level support for models fetched in DSH model providers.",
   "repository": {
