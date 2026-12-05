@@ -9,11 +9,15 @@
  * which is exactly the declaration this probe needs to test.
  */
 
+import { createHash } from 'node:crypto'
+
 export const name = 'dsh-model-capability-probe'
 export const inject = ['connection', 'llm']
 
 const ROUTE = '/api/model-capability'
 const PROBE_TIMEOUT_MS = 45_000
+const CACHE_SCHEMA = 2
+const CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000
 const CACHE = new Map()
 const META_CACHE = new Map()
 
@@ -52,6 +56,58 @@ function normalizeHeaders(input) {
 
 function trimBase(baseURL) {
   return String(baseURL ?? '').replace(/\/+$/, '')
+}
+
+function normalizedHeaders(headers) {
+  return Object.entries(headers ?? {})
+    .map(([key, value]) => [String(key).toLowerCase(), String(value)])
+    .sort(([left], [right]) => left.localeCompare(right))
+}
+
+function digest(value) {
+  return createHash('sha256').update(value).digest('hex')
+}
+
+function probeFingerprint(provider, model, target) {
+  const opaque = digest(JSON.stringify({
+    schema: CACHE_SCHEMA,
+    provider,
+    model,
+    kind: target.kind,
+    api: target.api,
+    baseURL: trimBase(target.baseURL),
+    headers: normalizedHeaders(target.headers),
+    apiKey: target.apiKey ?? null,
+    thinkingLevelMap: target.thinkingLevelMap ?? null,
+  }))
+  return `v${CACHE_SCHEMA}:${opaque.slice(0, 32)}`
+}
+
+function cachedResult(key) {
+  const result = CACHE.get(key)
+  if (result === undefined) return null
+  const testedAt = Date.parse(result.testedAt ?? '')
+  if (!Number.isFinite(testedAt) || Date.now() - testedAt > CACHE_TTL_MS) {
+    CACHE.delete(key)
+    return null
+  }
+  return result
+}
+
+function cachedMetadata(key) {
+  const entry = META_CACHE.get(key)
+  if (entry === undefined) return null
+  if (!Number.isFinite(entry.savedAt) || Date.now() - entry.savedAt > CACHE_TTL_MS
+    || !(entry.value instanceof Map)) {
+    META_CACHE.delete(key)
+    return null
+  }
+  return entry.value
+}
+
+function storeMetadata(key, value) {
+  META_CACHE.set(key, { savedAt: Date.now(), value })
+  return value
 }
 
 function messagesRoot(baseURL) {
@@ -116,6 +172,7 @@ async function resolveProbeTarget(adapter, provider, model) {
       baseURL,
       headers: normalizeHeaders(profile.headers),
       apiKey,
+      thinkingLevelMap: modelDef?.thinkingLevelMap,
     }
   }
 
@@ -204,6 +261,7 @@ async function requestJson(target, model, body, signal) {
       latencyMs: Date.now() - started,
     }
   } catch (error) {
+    if (signal?.aborted) throw error
     return {
       url,
       status: 0,
@@ -249,13 +307,11 @@ function metadataOfItem(item) {
 
 async function metadataFor(adapter, provider, refresh) {
   const target = await resolveProbeTarget(adapter, provider)
-  const cacheKey = `${provider}\u0000${target.api}\u0000${target.baseURL}`
-  if (!refresh && META_CACHE.has(cacheKey)) return META_CACHE.get(cacheKey)
+  const cacheKey = probeFingerprint(provider, '__metadata__', target)
+  const cached = refresh ? null : cachedMetadata(cacheKey)
+  if (cached !== null) return cached
   const map = new Map()
-  if (target.kind === 'deepseek') {
-    META_CACHE.set(cacheKey, map)
-    return map
-  }
+  if (target.kind === 'deepseek') return storeMetadata(cacheKey, map)
   const timeout = AbortSignal.timeout(PROBE_TIMEOUT_MS)
   try {
     const response = await fetch(metadataUrl(target), {
@@ -264,11 +320,13 @@ async function metadataFor(adapter, provider, refresh) {
       signal: timeout,
       headers: requestHeaders(target),
     })
+    if (!response.ok) return map
     const text = await response.text()
     const parsed = (() => { try { return JSON.parse(text) } catch { return undefined } })()
     const list = Array.isArray(parsed?.data) ? parsed.data
       : Array.isArray(parsed?.models) ? parsed.models
-        : []
+        : null
+    if (list === null) return map
     for (const item of list) {
       const id = typeof item?.id === 'string'
         ? item.id
@@ -278,10 +336,11 @@ async function metadataFor(adapter, provider, refresh) {
       if (metadata !== null) map.set(id, metadata)
     }
   } catch {
-    // Metadata is best-effort; a caller can still use the live probe.
+    // Metadata is best-effort; a caller can still use the live probe. Do not
+    // cache transient failures as an empty provider catalog.
+    return map
   }
-  META_CACHE.set(cacheKey, map)
-  return map
+  return storeMetadata(cacheKey, map)
 }
 
 function responseDetail(result) {
@@ -428,8 +487,18 @@ function imageBody(target, model) {
   }
 }
 
+function mappedReasoningLevel(target, level) {
+  const map = target.thinkingLevelMap
+  const mapped = map !== null && typeof map === 'object' ? map[level] : undefined
+  return {
+    wire: typeof mapped === 'string' && mapped.length > 0 ? mapped : level,
+    omit: level === 'off' && mapped === undefined,
+  }
+}
+
 function reasoningBody(target, model, level) {
   const prompt = 'Reply with the single word OK.'
+  const mapped = mappedReasoningLevel(target, level)
   if (target.kind === 'deepseek') {
     const effort = level
     return {
@@ -442,6 +511,8 @@ function reasoningBody(target, model, level) {
     }
   }
   if (isAnthropic(target.api)) {
+    // Anthropic expresses effort through protocol-native token budgets here;
+    // arbitrary OpenAI-style wire spellings are not valid on this endpoint.
     if (level === 'off') {
       return {
         model,
@@ -461,6 +532,8 @@ function reasoningBody(target, model, level) {
     }
   }
   if (isGoogle(target.api)) {
+    // Google likewise uses a protocol-native budget rather than a free-form
+    // effort string. Keep the normalized level for UI/result reporting.
     const budgets = { off: 0, minimal: 512, low: 1024, medium: 4096, high: 8192, max: 16384 }
     return {
       contents: [{ role: 'user', parts: [{ text: prompt }] }],
@@ -471,11 +544,14 @@ function reasoningBody(target, model, level) {
     }
   }
   if (isResponses(target.api)) {
+    // Responses encodes the default normalized `off` level explicitly as
+    // `none`; Chat Completions represents the same default by omission.
+    const effort = level === 'off' && mapped.omit ? 'none' : mapped.wire
     return {
       model,
       max_output_tokens: 64,
       input: [{ role: 'user', content: [{ type: 'input_text', text: prompt }] }],
-      ...level === 'off' ? {} : { reasoning: { effort: level } },
+      reasoning: { effort },
     }
   }
   return {
@@ -483,15 +559,23 @@ function reasoningBody(target, model, level) {
     max_tokens: 64,
     stream: false,
     messages: [{ role: 'user', content: prompt }],
-    ...level === 'off' ? {} : { reasoning_effort: level },
+    ...mapped.omit ? {} : { reasoning_effort: mapped.wire },
   }
 }
 
 function candidateReasoningLevels(target, declared) {
   if (target.kind === 'deepseek') return ['off', 'low', 'high', 'max']
-  const common = ['minimal', 'low', 'medium', 'high', 'max']
   const order = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
-  const set = new Set([...declared, ...common])
+  const map = target.thinkingLevelMap
+  if (map !== null && typeof map === 'object') {
+    return order.filter(level => {
+      const mapped = map[level]
+      if (mapped === null) return false
+      if (level === 'xhigh' || level === 'max') return mapped !== undefined
+      return true
+    })
+  }
+  const set = new Set([...declared, 'off', 'minimal', 'low', 'medium', 'high'])
   return order.filter(level => set.has(level))
 }
 
@@ -558,17 +642,32 @@ async function modelsFor(ctx, provider, refresh) {
       // listModels metadata is enough when exact resolution fails; the probe
       // itself reports the actionable error.
     }
-    const declaredLevels = info.reasoning?.efforts?.map(effort => effort.id) ?? []
+    const configuredLevels = info.reasoning?.efforts?.map(effort => effort.id) ?? []
     const meta = metadata.get(item.id) ?? null
-    const cacheKey = `${provider}\u0000${item.id}`
+    let fingerprint = null
+    let liveProbeRequests = null
+    let cached = null
+    try {
+      const target = await resolveProbeTarget(adapter, provider, item.id)
+      fingerprint = probeFingerprint(provider, item.id, target)
+      liveProbeRequests = 1 + candidateReasoningLevels(target, configuredLevels).length
+      cached = cachedResult(`${fingerprint}\u0000${provider}\u0000${item.id}`)
+    } catch {
+      // A listed model can remain visible even when its endpoint is incomplete.
+      // The live probe reports the actionable resolution error.
+    }
     models.push({
       provider,
       id: item.id,
       name: info.name ?? item.name ?? item.id,
       inputModalities: meta?.inputModalities ?? info.inputModalities ?? null,
-      reasoningLevels: meta?.reasoningLevels?.length ? meta.reasoningLevels : declaredLevels,
+      reasoningLevels: meta?.reasoningLevels?.length ? meta.reasoningLevels : configuredLevels,
+      configuredInputModalities: info.inputModalities ?? null,
+      configuredReasoningLevels: configuredLevels,
       metadata: meta,
-      cached: CACHE.get(cacheKey) ?? null,
+      fingerprint,
+      liveProbeRequests,
+      cached,
     })
   }
   return models
@@ -578,15 +677,16 @@ async function probeOne(ctx, provider, model, signal, metadataOnly = false) {
   const adapter = adapterFor(ctx, provider)
   const info = await ctx.llm.resolveModelInfo(provider, model)
   const target = await resolveProbeTarget(adapter, provider, model)
-  const declaredLevels = info.reasoning?.efforts?.map(effort => effort.id) ?? []
+  const fingerprint = probeFingerprint(provider, model, target)
+  const configuredLevels = info.reasoning?.efforts?.map(effort => effort.id) ?? []
   const declared = {
     inputModalities: info.inputModalities ?? null,
-    reasoningLevels: declaredLevels,
+    reasoningLevels: configuredLevels,
   }
   if (metadataOnly) {
     const meta = (await metadataFor(adapter, provider, false).catch(() => new Map())).get(model) ?? null
     const inputs = meta?.inputModalities ?? declared.inputModalities
-    const levels = meta?.reasoningLevels?.length ? meta.reasoningLevels : declaredLevels
+    const levels = meta?.reasoningLevels?.length ? meta.reasoningLevels : configuredLevels
     const imageStatus = Array.isArray(inputs) && inputs.length > 0
       ? inputs.includes('image') ? 'declared' : 'unsupported'
       : 'unknown'
@@ -595,6 +695,8 @@ async function probeOne(ctx, provider, model, signal, metadataOnly = false) {
       model,
       testedAt: new Date().toISOString(),
       mode: 'metadata',
+      cacheSchema: CACHE_SCHEMA,
+      fingerprint,
       declared,
       metadata: meta,
       image: {
@@ -604,7 +706,7 @@ async function probeOne(ctx, provider, model, signal, metadataOnly = false) {
       reasoning: levels.map(level => ({ level, status: 'declared' })),
     }
   }
-  const levels = candidateReasoningLevels(target, declaredLevels)
+  const levels = candidateReasoningLevels(target, configuredLevels)
   const [image, reasoning] = await Promise.all([
     probeImage(target, model, signal),
     probeReasoning(target, model, levels, signal),
@@ -614,11 +716,13 @@ async function probeOne(ctx, provider, model, signal, metadataOnly = false) {
     model,
     testedAt: new Date().toISOString(),
     mode: 'live',
+    cacheSchema: CACHE_SCHEMA,
+    fingerprint,
     declared,
     image,
     reasoning,
   }
-  CACHE.set(`${provider}\u0000${model}`, result)
+  CACHE.set(`${fingerprint}\u0000${provider}\u0000${model}`, result)
   return result
 }
 

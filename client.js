@@ -6,8 +6,8 @@
  *   - whether the endpoint actually accepts an image for that model;
  *   - which reasoning/thinking levels the endpoint accepts.
  *
- * Results are cached in localStorage per provider so opening the settings page
- * again does not spend tokens on models that were already tested.
+ * Results are cached by provider, model, and endpoint/account fingerprint. Live
+ * probes require explicit confirmation; metadata-only probes remain automatic.
  */
 
 window.__ModuleLoader__.load({
@@ -18,7 +18,10 @@ window.__ModuleLoader__.load({
     const AUTO_KEY = 'dsh.model-capability.auto'
     const AUTO_ENABLE_KEY = 'dsh.model-capability.auto-enable'
     const METADATA_KEY = 'dsh.model-capability.metadata'
-    const RESULT_PREFIX = 'dsh.model-capability.result.v1.'
+    const RESULT_PREFIX = 'dsh.model-capability.result.v2.'
+    const CACHE_SCHEMA = 2
+    const CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000
+    const WRITABLE_REASONING_LEVELS = new Set(['minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
     const PROBE_CONCURRENCY = 3
 
     // All provider cards share this queue so opening Settings does not fire one
@@ -53,15 +56,27 @@ window.__ModuleLoader__.load({
         'metadataOnly': 'Metadata only (no tokens)',
         'metadataHint': 'Reads provider model metadata without calling the model.',
         'declared': 'Declared',
-        'runAll': 'Test all',
+        'runAll': 'Test untested',
+        'stop': 'Stop',
+        'stopping': 'Stopping',
+        'liveConfirm': 'Live testing will call {models} model(s) with up to {requests} inference request(s), which may consume tokens and incur charges. Continue?',
+        'liveWaiting': '{count} model(s) are waiting. Choose “Test untested” to review the request estimate and confirm live testing.',
+        'stopped': 'Stopped after {done}/{total} completed model(s). No remaining model will be started; an in-flight request may already have reached the provider and incurred charges.',
         'enableAll': 'Enable all',
         'enable': 'Enable',
         'enabled': 'Enabled',
         'enabling': 'Enabling',
         'enableDone': 'Enabled {count} model(s).',
+        'enableSummary': 'Enable finished: {complete} complete, {partial} partial, {failed} failed.',
         'enableNone': 'No detected capability to enable.',
         'enableFailed': 'Enable failed',
         'enableHint': 'Enable writes detected capabilities into this provider configuration.',
+        'enableInvalidModels': 'The current models setting is invalid; no capability settings were changed.',
+        'enableInvalidOverrides': 'The current modelOverrides setting is invalid; no capability settings were changed.',
+        'enableMixedCatalog': 'Explicit models and modelOverrides are both configured; refusing an unsafe write.',
+        'enableModelMissing': 'The model is not present exactly once in the explicit model list; refusing to replace the inherited catalog.',
+        'enableInputUnknown': 'The current input modalities cannot be resolved safely; no capability settings were changed.',
+        'enableReasoningUnsafe': 'Reasoning levels could not be added safely because the provider wire mapping is unavailable. Existing levels were preserved.',
         'refresh': 'Refresh',
         'updateModels': 'Update model list',
         'updatingModels': 'Updating list',
@@ -70,6 +85,7 @@ window.__ModuleLoader__.load({
         'updateModelsEmpty': 'The provider returned no models; the configured list was left unchanged.',
         'updateModelsHint': 'Fetch the provider model directory and add new IDs without overwriting existing settings. If live auto-detect is enabled, new models may consume tokens.',
         'updateModelsFailed': 'Model-list update failed',
+        'updateModelsCatalog': 'This provider inherits its installed catalog. Updating would replace it with a fixed list, so no changes were made.',
         'updateModelsOverrides': 'This provider uses modelOverrides; converting its catalog to a fixed models list would be unsafe, so no changes were made.',
         'updateModelsInvalidConfig': 'The current models setting is not a list; no changes were made.',
         'testing': 'Testing',
@@ -98,15 +114,27 @@ window.__ModuleLoader__.load({
         'metadataOnly': '仅元数据（不耗 token）',
         'metadataHint': '只读取供应商模型元数据，不调用模型。',
         'declared': '声明',
-        'runAll': '检测全部',
+        'runAll': '检测未测模型',
+        'stop': '停止',
+        'stopping': '正在停止',
+        'liveConfirm': '真实检测将调用 {models} 个模型，最多发起 {requests} 次推理请求，可能消耗 token 并产生费用。是否继续？',
+        'liveWaiting': '有 {count} 个模型等待检测。请选择“检测未测模型”，查看请求上限并确认真实检测。',
+        'stopped': '已在完成 {done}/{total} 个模型后停止，不会再启动剩余检测；进行中的请求可能已到达供应商并产生费用。',
         'enableAll': '启用全部',
         'enable': '启用',
         'enabled': '已启用',
         'enabling': '启用中',
         'enableDone': '已启用 {count} 个模型。',
+        'enableSummary': '启用完成：成功 {complete} 个，部分完成 {partial} 个，失败 {failed} 个。',
         'enableNone': '暂无可启用的检测结果。',
         'enableFailed': '启用失败',
         'enableHint': '启用会把检测到的能力写入当前供应商配置。',
+        'enableInvalidModels': '当前 models 配置无效，未写入任何能力设置。',
+        'enableInvalidOverrides': '当前 modelOverrides 配置无效，未写入任何能力设置。',
+        'enableMixedCatalog': '同时存在显式 models 和 modelOverrides，为避免破坏配置，已拒绝写入。',
+        'enableModelMissing': '目标模型未在显式模型列表中恰好出现一次，为避免替换继承目录，已拒绝写入。',
+        'enableInputUnknown': '无法安全解析当前输入模态，未写入任何能力设置。',
+        'enableReasoningUnsafe': '缺少供应商精确 wire 映射，无法安全新增思考档位；现有档位已保留。',
         'refresh': '刷新',
         'updateModels': '更新模型列表',
         'updatingModels': '正在更新列表',
@@ -115,6 +143,7 @@ window.__ModuleLoader__.load({
         'updateModelsEmpty': '供应商未返回模型，已保留当前配置。',
         'updateModelsHint': '从供应商目录获取模型，仅按 ID 添加新模型，不覆盖现有配置；若开启真实自动检测，新模型可能消耗 token。',
         'updateModelsFailed': '更新模型列表失败',
+        'updateModelsCatalog': '当前供应商继承内置模型目录；更新会把它替换成固定列表，因此未作修改。',
         'updateModelsOverrides': '该供应商使用 modelOverrides；转换成固定 models 列表可能破坏目录继承，因此未作修改。',
         'updateModelsInvalidConfig': '当前 models 配置不是列表，因此未作修改。',
         'testing': '检测中',
@@ -200,18 +229,34 @@ window.__ModuleLoader__.load({
     function readCache(provider) {
       try {
         const parsed = JSON.parse(localStorage.getItem(`${RESULT_PREFIX}${provider}`) ?? '{}')
-        return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
+        if (parsed?.version !== CACHE_SCHEMA || parsed.results === null
+          || typeof parsed.results !== 'object' || Array.isArray(parsed.results)) return {}
+        return parsed.results
       } catch {
         return {}
       }
     }
 
     function writeCache(provider, results) {
-      try { localStorage.setItem(`${RESULT_PREFIX}${provider}`, JSON.stringify(results)) } catch { /* private mode */ }
+      try {
+        localStorage.setItem(`${RESULT_PREFIX}${provider}`, JSON.stringify({
+          version: CACHE_SCHEMA,
+          savedAt: new Date().toISOString(),
+          results,
+        }))
+      } catch { /* private mode */ }
     }
 
     function clearCache(provider) {
       try { localStorage.removeItem(`${RESULT_PREFIX}${provider}`) } catch { /* private mode */ }
+    }
+
+    function resultMatchesModel(result, model, now = Date.now()) {
+      if (result === null || typeof result !== 'object' || result.cacheSchema !== CACHE_SCHEMA) return false
+      if (typeof result.fingerprint !== 'string' || result.fingerprint.length === 0
+        || result.fingerprint !== model?.fingerprint) return false
+      const testedAt = Date.parse(result.testedAt ?? '')
+      return Number.isFinite(testedAt) && now - testedAt <= CACHE_TTL_MS
     }
 
     function readAutoEnable() {
@@ -249,8 +294,175 @@ window.__ModuleLoader__.load({
       node[path[path.length - 1]] = value
     }
 
+    function modelListUpdateTarget(current, overrides, isPiAi) {
+      if (overrides !== undefined) {
+        if (overrides === null || typeof overrides !== 'object' || Array.isArray(overrides)
+          || Object.keys(overrides).length > 0) return { error: 'updateModelsOverrides' }
+      }
+      if (current !== undefined && !Array.isArray(current)) return { error: 'updateModelsInvalidConfig' }
+      if (isPiAi && (current === undefined || current.length === 0)) return { error: 'updateModelsCatalog' }
+      return { entries: Array.isArray(current) ? current.slice() : [] }
+    }
+
     function uniqueValues(values) {
       return [...new Set(values.filter(value => typeof value === 'string' && value.length > 0))]
+    }
+
+    function desiredCapabilities(result, isPiAi) {
+      const image = result?.image?.status === 'supported' || result?.image?.status === 'declared'
+      const reasoning = isPiAi && Array.isArray(result?.reasoning)
+        ? uniqueValues(result.reasoning
+          .filter(item => item !== null && typeof item === 'object'
+            && (item.status === 'supported' || item.status === 'declared')
+            && item.level !== 'off' && WRITABLE_REASONING_LEVELS.has(item.level))
+          .map(item => item.level))
+        : []
+      return { image, reasoning, applicable: image || reasoning.length > 0 }
+    }
+
+    function configuredInputs(model) {
+      return Array.isArray(model?.configuredInputModalities)
+        ? uniqueValues(model.configuredInputModalities)
+        : []
+    }
+
+    function configuredReasoning(model) {
+      return Array.isArray(model?.configuredReasoningLevels)
+        ? uniqueValues(model.configuredReasoningLevels)
+        : []
+    }
+
+    function reconcileEnabledResult(model, result, isPiAi) {
+      if (result === null || typeof result !== 'object') return result
+      const desired = desiredCapabilities(result, isPiAi)
+      if (!desired.applicable) {
+        const next = { ...result, enabled: false, enableState: 'not-applicable' }
+        delete next.enabledAt
+        delete next.enabledChanged
+        return next
+      }
+      const inputs = configuredInputs(model)
+      const efforts = configuredReasoning(model)
+      const imageMatches = !desired.image || inputs.includes('image')
+      const matchedEfforts = desired.reasoning.filter(level => efforts.includes(level)).length
+      const enabled = imageMatches && matchedEfforts === desired.reasoning.length
+      const matched = (desired.image && imageMatches ? 1 : 0) + matchedEfforts
+      const next = {
+        ...result,
+        enabled,
+        enableState: enabled ? 'enabled' : matched > 0 ? 'partial' : 'not-enabled',
+      }
+      if (enabled) delete next.enableError
+      else {
+        delete next.enabledAt
+        delete next.enabledChanged
+      }
+      return next
+    }
+
+    function capabilityConfigError(code) {
+      const error = new Error(code)
+      error.code = code
+      return error
+    }
+
+    function planCapabilityWrite(config, settingsPath, isPiAi, model, result) {
+      const desired = desiredCapabilities(result, isPiAi)
+      if (!desired.applicable) return { changed: false, applicable: false, model: model.id }
+      const profileConfig = getPath(config, settingsPath)
+      if (profileConfig === null || typeof profileConfig !== 'object' || Array.isArray(profileConfig)) {
+        throw capabilityConfigError('enableInvalidModels')
+      }
+      const currentModels = profileConfig.models
+      if (currentModels !== undefined && !Array.isArray(currentModels)) {
+        throw capabilityConfigError('enableInvalidModels')
+      }
+      const currentOverrides = profileConfig.modelOverrides
+      if (currentOverrides !== undefined
+        && (currentOverrides === null || typeof currentOverrides !== 'object' || Array.isArray(currentOverrides))) {
+        throw capabilityConfigError('enableInvalidOverrides')
+      }
+      const entries = Array.isArray(currentModels) ? currentModels.slice() : []
+      const overrides = currentOverrides !== undefined ? { ...currentOverrides } : {}
+      const explicit = entries.length > 0
+      if (explicit && Object.keys(overrides).length > 0) throw capabilityConfigError('enableMixedCatalog')
+      const inputField = isPiAi ? 'input' : 'inputModalities'
+      const applyDesired = (existing) => {
+        const next = { ...existing }
+        const effectiveInputs = uniqueValues([
+          ...configuredInputs(model),
+          ...(Array.isArray(existing[inputField]) ? existing[inputField] : []),
+        ])
+        const effectiveEfforts = uniqueValues([
+          ...configuredReasoning(model),
+          ...Object.keys(existing.reasoningEfforts !== null
+            && typeof existing.reasoningEfforts === 'object' && !Array.isArray(existing.reasoningEfforts)
+            ? existing.reasoningEfforts : {}),
+        ])
+        let changed = false
+        if (desired.image && !effectiveInputs.includes('image')) {
+          if (effectiveInputs.length === 0
+            || effectiveInputs.some(modality => modality !== 'text' && modality !== 'image')) {
+            throw capabilityConfigError('enableInputUnknown')
+          }
+          next[inputField] = uniqueValues([...effectiveInputs, 'image'])
+          changed = true
+        }
+        // reasoningEfforts values are provider wire spellings, not generic level
+        // IDs. Preserve known mappings, but never synthesize `level: level` for
+        // an inherited catalog because that can silently disable other efforts.
+        const missingEfforts = desired.reasoning.filter(level => !effectiveEfforts.includes(level))
+        return {
+          next,
+          changed,
+          complete: missingEfforts.length === 0,
+          warning: missingEfforts.length > 0 ? 'enableReasoningUnsafe' : undefined,
+        }
+      }
+
+      if (explicit) {
+        const positions = entries
+          .map((item, index) => item !== null && typeof item === 'object' && item.id === model.id ? index : -1)
+          .filter(index => index >= 0)
+        if (positions.length !== 1) throw capabilityConfigError('enableModelMissing')
+        const position = positions[0]
+        const applied = applyDesired(entries[position])
+        if (!applied.changed) {
+          return { changed: false, applicable: true, complete: applied.complete, warning: applied.warning, model: model.id }
+        }
+        entries[position] = applied.next
+        return {
+          changed: true,
+          applicable: true,
+          complete: applied.complete,
+          warning: applied.warning,
+          model: model.id,
+          path: [...settingsPath, 'models'],
+          value: entries,
+        }
+      }
+
+      if (!isPiAi) throw capabilityConfigError('enableModelMissing')
+      const existingOverride = overrides[model.id]
+      if (existingOverride !== undefined && (existingOverride === null
+        || typeof existingOverride !== 'object' || Array.isArray(existingOverride)
+        || Object.prototype.hasOwnProperty.call(existingOverride, 'id'))) {
+        throw capabilityConfigError('enableInvalidOverrides')
+      }
+      const applied = applyDesired(existingOverride ?? {})
+      if (!applied.changed) {
+        return { changed: false, applicable: true, complete: applied.complete, warning: applied.warning, model: model.id }
+      }
+      overrides[model.id] = applied.next
+      return {
+        changed: true,
+        applicable: true,
+        complete: applied.complete,
+        warning: applied.warning,
+        model: model.id,
+        path: [...settingsPath, 'modelOverrides'],
+        value: overrides,
+      }
     }
 
     function adoptDiscoveredModel(candidate, isPiAi) {
@@ -298,6 +510,8 @@ window.__ModuleLoader__.load({
     function ProviderCapabilityPanel(props) {
       const provider = props?.provider
       const providerId = provider?.provider
+      const settingsNsForProvider = provider?.settingsNs
+      const isPiAiProvider = settingsNsForProvider === 'llm-pi-ai' || String(settingsNsForProvider).includes('pi-ai')
       const configured = props?.configured !== false
       const keyConfigured = props?.keyConfigured !== false
       const [models, setModels] = React.useState([])
@@ -305,6 +519,7 @@ window.__ModuleLoader__.load({
       const [loading, setLoading] = React.useState(false)
       const [running, setRunning] = React.useState(false)
       const [progress, setProgress] = React.useState(null)
+      const [probeMessage, setProbeMessage] = React.useState('')
       const [error, setError] = React.useState('')
       const [auto, setAuto] = React.useState(readAuto)
       const [autoEnable, setAutoEnable] = React.useState(readAutoEnable)
@@ -320,19 +535,26 @@ window.__ModuleLoader__.load({
       const metadataOnlyRef = React.useRef(metadataOnly)
       const resultsRef = React.useRef(results)
       const updatingModelsRef = React.useRef(false)
+      const stopRequestedRef = React.useRef(false)
+      const abortControllerRef = React.useRef(null)
       const loadSequenceRef = React.useRef(0)
       const loadModelsRef = React.useRef(null)
 
-      React.useEffect(() => () => { mounted.current = false }, [])
+      React.useEffect(() => () => {
+        mounted.current = false
+        stopRequestedRef.current = true
+        abortControllerRef.current?.abort()
+      }, [])
       React.useEffect(() => { autoRef.current = auto }, [auto])
       React.useEffect(() => { autoEnableRef.current = autoEnable }, [autoEnable])
       React.useEffect(() => { metadataOnlyRef.current = metadataOnly }, [metadataOnly])
       React.useEffect(() => { resultsRef.current = results }, [results])
 
-      const probeOne = async (model) => {
+      const probeOne = async (model, signal) => {
         const response = await fetch('api/model-capability', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
+          signal,
           body: JSON.stringify({ provider: providerId, model, metadataOnly: metadataOnlyRef.current }),
         })
         let payload
@@ -349,7 +571,6 @@ window.__ModuleLoader__.load({
         const settingsNs = provider?.settingsNs
         if (!settingsNs) throw new Error('settings namespace unavailable')
         const settingsPath = Array.isArray(provider?.settingsPath) ? provider.settingsPath.slice() : []
-        const modelPath = [...settingsPath, 'models']
         const isPiAi = settingsNs === 'llm-pi-ai' || String(settingsNs).includes('pi-ai')
         return queueSettingsWrite(async () => {
           for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -359,66 +580,22 @@ window.__ModuleLoader__.load({
             const nsView = namespaces.find(item => item !== null && typeof item === 'object' && item.ns === settingsNs)
             if (!nsView) throw new Error(`settings namespace ${settingsNs} not found`)
             const config = JSON.parse(JSON.stringify(nsView.value ?? {}))
-            const current = getPath(config, modelPath)
-            const entries = Array.isArray(current) ? current.slice() : []
-            const position = entries.findIndex(item => item !== null && typeof item === 'object' && item.id === model.id)
-            const existing = position >= 0 ? { ...entries[position] } : {}
-            const imageSupported = result?.image?.status === 'supported' || result?.image?.status === 'declared'
-            const usableLevels = isPiAi && Array.isArray(result?.reasoning)
-              ? result.reasoning
-                .filter(item => item !== null && typeof item === 'object'
-                  && (item.status === 'supported' || item.status === 'declared')
-                  && item.level !== 'off')
-                .map(item => item.level)
-              : []
-            const inputField = isPiAi ? 'input' : 'inputModalities'
-            const currentInput = Array.isArray(existing[inputField]) && existing[inputField].length > 0
-              ? existing[inputField].slice()
-              : Array.isArray(existing.input) && existing.input.length > 0 ? existing.input.slice()
-                : Array.isArray(existing.inputModalities) && existing.inputModalities.length > 0 ? existing.inputModalities.slice() : ['text']
-            let changed = false
-            if (imageSupported && !currentInput.includes('image')) {
-              currentInput.push('image')
-              changed = true
-            }
-            if (currentInput.length > 0) existing[inputField] = uniqueValues(currentInput)
-            if (isPiAi && usableLevels.length > 0) {
-              const currentEfforts = existing.reasoningEfforts !== null
-                && typeof existing.reasoningEfforts === 'object'
-                && !Array.isArray(existing.reasoningEfforts)
-                ? { ...existing.reasoningEfforts } : {}
-              for (const level of usableLevels) {
-                if (currentEfforts[level] === undefined) {
-                  currentEfforts[level] = level
-                  changed = true
-                }
+            let plan
+            try {
+              plan = planCapabilityWrite(config, settingsPath, isPiAi, model, result)
+            } catch (exception) {
+              if (typeof exception?.code === 'string' && exception.code.startsWith('enable')) {
+                throw new Error(label(exception.code))
               }
-              if (currentEfforts.off === undefined) {
-                currentEfforts.off = null
-                changed = true
-              }
-              existing.reasoningEfforts = currentEfforts
+              throw exception
             }
-            if (!imageSupported && usableLevels.length === 0) {
-              return { changed: false, applicable: false, model: model.id }
-            }
-            if (position < 0) {
-              existing.id = model.id
-              existing.name = model.name || model.id
-              if (typeof model.contextWindow === 'number') existing.contextWindow = model.contextWindow
-              if (typeof model.maxTokens === 'number') existing.maxTokens = model.maxTokens
-              entries.push(existing)
-              changed = true
-            } else if (changed) {
-              entries[position] = existing
-            }
-            if (!changed) return { changed: false, model: model.id }
+            if (!plan.changed) return plan
             const response = await settingsApi.mutate(settingsNs, [{
               op: 'set',
-              path: modelPath,
-              value: entries,
+              path: plan.path,
+              value: plan.value,
             }], nsView.revision)
-            if (response?.ok === true) return { changed: true, model: model.id }
+            if (response?.ok === true) return plan
             if (response?.error?.code === 'settings/conflict' && attempt === 0) continue
             throw new Error(response?.error?.message ?? 'settings write refused')
           }
@@ -456,15 +633,10 @@ window.__ModuleLoader__.load({
               const config = JSON.parse(JSON.stringify(nsView.value ?? {}))
               const profileConfig = getPath(config, settingsPath)
               const overrides = profileConfig?.modelOverrides
-              if (overrides !== null && typeof overrides === 'object' && !Array.isArray(overrides)
-                && Object.keys(overrides).length > 0) {
-                throw new Error(label('updateModelsOverrides'))
-              }
               const current = getPath(config, modelPath)
-              if (current !== undefined && !Array.isArray(current)) {
-                throw new Error(label('updateModelsInvalidConfig'))
-              }
-              const entries = Array.isArray(current) ? current.slice() : []
+              const target = modelListUpdateTarget(current, overrides, isPiAi)
+              if (target.error !== undefined) throw new Error(label(target.error))
+              const entries = target.entries
               const baseURL = typeof profileConfig?.baseURL === 'string' && profileConfig.baseURL.length > 0
                 ? profileConfig.baseURL
                 : typeof provider?.defaultBaseURL === 'string' && provider.defaultBaseURL.length > 0 ? provider.defaultBaseURL : undefined
@@ -517,51 +689,115 @@ window.__ModuleLoader__.load({
         }
       }
 
+      const applyEnableOutcome = (result, outcome) => {
+        const complete = outcome.complete === true
+        const updated = {
+          ...result,
+          enabled: complete,
+          enableState: complete ? 'enabled' : 'partial',
+          enabledChanged: outcome.changed === true,
+        }
+        if (complete) {
+          updated.enabledAt = new Date().toISOString()
+          delete updated.enableError
+        } else {
+          delete updated.enabledAt
+          updated.enableError = label(outcome.warning ?? 'enableReasoningUnsafe')
+        }
+        return updated
+      }
+
+      const liveRequestCount = (list) => list.reduce((total, model) => {
+        const count = Number.isInteger(model?.liveProbeRequests) && model.liveProbeRequests > 0
+          ? model.liveProbeRequests : 6
+        return total + count
+      }, 0)
+
+      const stopRun = () => {
+        if (!runningRef.current) return
+        stopRequestedRef.current = true
+        abortControllerRef.current?.abort()
+        setProbeMessage(label('stopping'))
+      }
+
       const runModels = async (list, options = {}) => {
         if (runningRef.current || list.length === 0) return
+        if (!metadataOnlyRef.current && options.confirmedLive !== true) {
+          setProbeMessage(label('liveWaiting', { count: list.length }))
+          return
+        }
+        stopRequestedRef.current = false
+        const controller = new AbortController()
+        abortControllerRef.current = controller
         runningRef.current = true
         setRunning(true)
+        setProbeMessage('')
         setError('')
         const shouldEnable = options.enable === undefined ? autoEnableRef.current : options.enable === true
         const next = { ...resultsRef.current }
+        let completed = 0
         try {
           for (let index = 0; index < list.length; index += 1) {
+            if (stopRequestedRef.current) break
             const model = list[index]
-            setProgress({ done: index, total: list.length, model: model.id })
+            setProgress({ done: completed, total: list.length, model: model.id })
             try {
-              const result = await enqueueProbe(() => probeOne(model.id))
+              const result = await enqueueProbe(() => probeOne(model.id, controller.signal))
+              if (stopRequestedRef.current) break
+              if (!resultMatchesModel(result, model)) {
+                setError('The provider configuration changed during detection. Refresh and try again.')
+                continue
+              }
               let value = result
               if (shouldEnable && result !== null && typeof result === 'object') {
                 try {
                   const outcome = await enableModel(model, result)
-                  if (outcome.applicable !== false) {
-                    value = { ...result, enabledAt: new Date().toISOString(), enabledChanged: outcome.changed === true }
-                  }
+                  if (outcome.applicable !== false) value = applyEnableOutcome(result, outcome)
                 } catch (enableError) {
-                  value = { ...result, enableError: String(enableError?.message ?? enableError) }
+                  value = { ...result, enabled: false, enableError: String(enableError?.message ?? enableError) }
                 }
+              } else {
+                value = reconcileEnabledResult(model, result, isPiAiProvider)
               }
               next[model.id] = value
             } catch (exception) {
+              if (stopRequestedRef.current || exception?.name === 'AbortError') break
               next[model.id] = {
                 provider: providerId,
                 model: model.id,
                 testedAt: new Date().toISOString(),
+                cacheSchema: CACHE_SCHEMA,
+                fingerprint: model.fingerprint,
                 error: String(exception?.message ?? exception),
               }
             }
+            completed += 1
             if (!mounted.current) return
             resultsRef.current = { ...next }
             setResults({ ...next })
             writeCache(providerId, next)
           }
         } finally {
+          const stopped = stopRequestedRef.current
+          abortControllerRef.current = null
           runningRef.current = false
           if (mounted.current) {
             setRunning(false)
             setProgress(null)
+            if (stopped) setProbeMessage(label('stopped', { done: completed, total: list.length }))
           }
         }
+      }
+
+      const requestRun = (list, options = {}) => {
+        if (runningRef.current || list.length === 0) return
+        if (!metadataOnlyRef.current) {
+          const requests = liveRequestCount(list)
+          if (!window.confirm(label('liveConfirm', { models: list.length, requests }))) return
+          void runModels(list, { ...options, confirmedLive: true })
+          return
+        }
+        void runModels(list, options)
       }
 
       const enableOne = async (model) => {
@@ -579,12 +815,14 @@ window.__ModuleLoader__.load({
             setEnableMessage(label('enableNone'))
             return
           }
-          const updated = { ...result, enabledAt: new Date().toISOString(), enabledChanged: outcome.changed === true }
+          const updated = applyEnableOutcome(result, outcome)
           const next = { ...resultsRef.current, [model.id]: updated }
           resultsRef.current = next
           setResults(next)
           writeCache(providerId, next)
-          setEnableMessage(outcome.changed ? label('enableDone', { count: 1 }) : label('enabled'))
+          setEnableMessage(outcome.complete === true
+            ? (outcome.changed ? label('enableDone', { count: 1 }) : label('enabled'))
+            : updated.enableError)
         } catch (exception) {
           setEnableMessage(`${label('enableFailed')}: ${String(exception?.message ?? exception)}`)
         } finally {
@@ -602,6 +840,8 @@ window.__ModuleLoader__.load({
         setEnabling(true)
         setEnableMessage('')
         let count = 0
+        let partialCount = 0
+        let failedCount = 0
         try {
           const next = { ...resultsRef.current }
           for (const model of list) {
@@ -610,18 +850,24 @@ window.__ModuleLoader__.load({
             try {
               const outcome = await enableModel(model, result)
               if (outcome.applicable === false) continue
-              next[model.id] = { ...result, enabledAt: new Date().toISOString(), enabledChanged: outcome.changed === true }
-              count += 1
+              next[model.id] = applyEnableOutcome(result, outcome)
+              if (outcome.complete === true) count += 1
+              else partialCount += 1
               resultsRef.current = { ...next }
               setResults({ ...next })
               writeCache(providerId, next)
             } catch (exception) {
-              next[model.id] = { ...result, enableError: String(exception?.message ?? exception) }
+              failedCount += 1
+              next[model.id] = { ...result, enabled: false, enableError: String(exception?.message ?? exception) }
               resultsRef.current = { ...next }
               setResults({ ...next })
+              writeCache(providerId, next)
             }
           }
-          setEnableMessage(count > 0 ? label('enableDone', { count }) : label('enableNone'))
+          const attempted = count + partialCount + failedCount
+          setEnableMessage(attempted > 0
+            ? label('enableSummary', { complete: count, partial: partialCount, failed: failedCount })
+            : label('enableNone'))
         } finally {
           if (mounted.current) setEnabling(false)
         }
@@ -643,23 +889,27 @@ window.__ModuleLoader__.load({
           if (payload?.ok !== true) throw new Error(payload?.error?.message ?? 'models failed')
           if (loadSequence !== loadSequenceRef.current) return
           const loaded = Array.isArray(payload.value?.models) ? payload.value.models : []
-          const cached = {}
-          for (const model of loaded) if (model.cached) cached[model.id] = model.cached
           const local = readCache(providerId)
-          const merged = { ...local }
-          for (const [id, result] of Object.entries(cached)) {
-            const localResult = local[id]
-            merged[id] = { ...(localResult ?? {}), ...result }
-            if (localResult?.enabledAt) merged[id].enabledAt = localResult.enabledAt
-            if (localResult?.enabledChanged !== undefined) merged[id].enabledChanged = localResult.enabledChanged
-            if (localResult?.enableError) merged[id].enableError = localResult.enableError
+          const merged = {}
+          for (const model of loaded) {
+            const localResult = resultMatchesModel(local[model.id], model) ? local[model.id] : undefined
+            const hostResult = resultMatchesModel(model.cached, model) ? model.cached : undefined
+            const localTime = Date.parse(localResult?.testedAt ?? '')
+            const hostTime = Date.parse(hostResult?.testedAt ?? '')
+            const selected = hostResult !== undefined && (!Number.isFinite(localTime) || hostTime > localTime)
+              ? hostResult : localResult
+            if (selected !== undefined) merged[model.id] = reconcileEnabledResult(model, selected, isPiAiProvider)
           }
           setModels(loaded)
           resultsRef.current = merged
           setResults(merged)
+          writeCache(providerId, merged)
           if (!suppressAuto && autoRef.current && !runningRef.current) {
             const missing = loaded.filter(model => resultsRef.current[model.id] === undefined)
-            if (missing.length > 0) void runModels(missing)
+            if (missing.length > 0) {
+              if (metadataOnlyRef.current) void runModels(missing)
+              else setProbeMessage(label('liveWaiting', { count: missing.length }))
+            }
           }
         } catch (exception) {
           if (mounted.current && loadSequence === loadSequenceRef.current) setError(String(exception?.message ?? exception))
@@ -775,27 +1025,36 @@ window.__ModuleLoader__.load({
                 : errors.length > 0 && reasoningItems.length === errors.length
                   ? React.createElement(Chip, { tone: 'error' }, label('error'))
                   : React.createElement(Chip, { tone: 'idle' }, label('notTested')),
-            result?.enabledAt
+            result?.enabled === true
               ? React.createElement(Chip, { tone: 'supported' }, label('enabled'))
               : result?.enableError
-                ? React.createElement(Chip, { tone: 'error', title: result.enableError }, label('enableFailed'))
+                ? React.createElement(React.Fragment, null,
+                  React.createElement(Chip, { tone: 'error', title: result.enableError }, label('enableFailed')),
+                  React.createElement('span', {
+                    style: {
+                      color: 'var(--dsw-alias-state-error-primary, #b91c1c)',
+                      fontSize: '11px',
+                      maxWidth: '260px',
+                      whiteSpace: 'normal',
+                    },
+                  }, result.enableError))
                 : null,
             React.createElement('button', {
               type: 'button',
               style: { ...buttonStyle, padding: '2px 7px', fontSize: '11px' },
               disabled: running || loading || enabling || updatingModels,
-              onClick: () => { void runModels([model]) },
+              onClick: () => { requestRun([model]) },
             }, label('runOne')),
             React.createElement('button', {
               type: 'button',
               style: { ...buttonStyle, padding: '2px 7px', fontSize: '11px' },
               title: label('enableHint'),
-              disabled: running || loading || enabling || updatingModels || result === undefined || result?.error !== undefined || result?.enabledAt !== undefined,
+              disabled: running || loading || enabling || updatingModels || result === undefined || result?.error !== undefined || result?.enabled === true,
               onClick: () => { void enableOne(model) },
             }, enabling ? label('enabling') : label('enable'))))
       })
 
-      return React.createElement('div', { style: panelStyle },
+      return React.createElement('div', { style: panelStyle, 'data-model-capability-provider': String(providerId) },
         React.createElement('div', { style: headerStyle },
           React.createElement('div', { style: { minWidth: 0 } },
             React.createElement('span', { style: titleStyle }, label('title')),
@@ -805,6 +1064,7 @@ window.__ModuleLoader__.load({
               React.createElement('input', {
                 type: 'checkbox',
                 checked: auto,
+                disabled: running || loading || enabling || updatingModels,
                 onChange: event => {
                   const next = event.target.checked
                   autoRef.current = next
@@ -812,7 +1072,10 @@ window.__ModuleLoader__.load({
                   writeAuto(next)
                   if (next && !runningRef.current) {
                     const missing = models.filter(model => resultsRef.current[model.id] === undefined)
-                    if (missing.length > 0) void runModels(missing)
+                    if (missing.length > 0) {
+                      if (metadataOnlyRef.current) void runModels(missing)
+                      else setProbeMessage(label('liveWaiting', { count: missing.length }))
+                    }
                   }
                 },
               }),
@@ -821,6 +1084,7 @@ window.__ModuleLoader__.load({
               React.createElement('input', {
                 type: 'checkbox',
                 checked: metadataOnly,
+                disabled: running || loading || enabling || updatingModels,
                 onChange: event => {
                   const next = event.target.checked
                   metadataOnlyRef.current = next
@@ -829,7 +1093,11 @@ window.__ModuleLoader__.load({
                   clearCache(providerId)
                   resultsRef.current = {}
                   setResults({})
-                  if (next && autoRef.current && !runningRef.current && models.length > 0) void runModels(models)
+                  if (next && autoRef.current && !runningRef.current && models.length > 0) {
+                    void runModels(models)
+                  } else if (!next && autoRef.current && models.length > 0) {
+                    setProbeMessage(label('liveWaiting', { count: models.length }))
+                  }
                 },
               }),
               label('metadataOnly')),
@@ -837,6 +1105,7 @@ window.__ModuleLoader__.load({
               React.createElement('input', {
                 type: 'checkbox',
                 checked: autoEnable,
+                disabled: running || loading || enabling || updatingModels,
                 onChange: event => {
                   const next = event.target.checked
                   autoEnableRef.current = next
@@ -845,10 +1114,28 @@ window.__ModuleLoader__.load({
                 },
               }),
               label('autoEnable')),
-            React.createElement('button', {
-              type: 'button', style: primaryStyle, disabled: running || loading || enabling || updatingModels || models.length === 0,
-              onClick: () => { void runModels(models.filter(model => results[model.id] === undefined)) },
-            }, running ? label('testing') : label('runAll')),
+            running
+              ? React.createElement('button', {
+                type: 'button',
+                style: {
+                  ...buttonStyle,
+                  cursor: stopRequestedRef.current ? 'not-allowed' : 'pointer',
+                  opacity: stopRequestedRef.current ? 0.55 : 1,
+                  borderColor: 'var(--dsw-alias-state-error-primary, #b91c1c)',
+                },
+                disabled: stopRequestedRef.current,
+                onClick: stopRun,
+              }, stopRequestedRef.current ? label('stopping') : label('stop'))
+              : React.createElement('button', {
+                type: 'button',
+                style: {
+                  ...primaryStyle,
+                  cursor: loading || enabling || updatingModels || models.length === 0 ? 'not-allowed' : 'pointer',
+                  opacity: loading || enabling || updatingModels || models.length === 0 ? 0.55 : 1,
+                },
+                disabled: loading || enabling || updatingModels || models.length === 0,
+                onClick: () => { requestRun(models.filter(model => results[model.id] === undefined)) },
+              }, label('runAll')),
             React.createElement('button', {
               type: 'button', style: buttonStyle, disabled: running || loading || enabling || updatingModels || models.length === 0,
               onClick: () => { void enableAll() },
@@ -863,9 +1150,10 @@ window.__ModuleLoader__.load({
               onClick: () => { void loadModels(true) },
             }, label('refresh')))),
         React.createElement('div', { style: hintStyle }, label('subtitle')),
-        loading ? React.createElement('div', { style: { ...hintStyle, marginTop: '6px' } }, label('testing')) : null,
-        updatingModels ? React.createElement('div', { style: { ...hintStyle, marginTop: '6px' } }, label('updatingModels')) : null,
-        running && progress ? React.createElement('div', { style: { ...hintStyle, marginTop: '6px' } }, label('progress', { done: progress.done + 1, total: progress.total, model: progress.model })) : null,
+        loading ? React.createElement('div', { role: 'status', 'aria-live': 'polite', style: { ...hintStyle, marginTop: '6px' } }, label('testing')) : null,
+        updatingModels ? React.createElement('div', { role: 'status', 'aria-live': 'polite', style: { ...hintStyle, marginTop: '6px' } }, label('updatingModels')) : null,
+        running && progress ? React.createElement('div', { role: 'status', 'aria-live': 'polite', style: { ...hintStyle, marginTop: '6px' } }, label('progress', { done: progress.done + 1, total: progress.total, model: progress.model })) : null,
+        probeMessage ? React.createElement('div', { role: 'status', style: { ...hintStyle, marginTop: '6px' } }, probeMessage) : null,
         error ? React.createElement('div', { role: 'alert', style: { ...hintStyle, marginTop: '6px', color: 'var(--dsw-alias-state-error-primary, #b91c1c)' } }, error) : null,
         updateMessage ? React.createElement('div', { role: 'status', style: { ...hintStyle, marginTop: '6px' } }, updateMessage) : null,
         enableMessage ? React.createElement('div', { role: 'status', style: { ...hintStyle, marginTop: '6px' } }, enableMessage) : null,
@@ -873,7 +1161,7 @@ window.__ModuleLoader__.load({
           ? React.createElement('div', { style: { ...hintStyle, marginTop: '6px' } }, label('needKey'))
           : models.length === 0 && !loading
             ? React.createElement('div', { style: { ...hintStyle, marginTop: '6px' } }, label('empty'))
-            : React.createElement('div', null, rows))
+            : React.createElement('div', { 'aria-busy': running || loading || enabling || updatingModels }, rows))
     }
 
     return {
