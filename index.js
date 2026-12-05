@@ -16,7 +16,7 @@ export const inject = ['connection', 'llm']
 
 const ROUTE = '/api/model-capability'
 const PROBE_TIMEOUT_MS = 45_000
-const CACHE_SCHEMA = 2
+const CACHE_SCHEMA = 3
 const CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000
 const CACHE = new Map()
 const META_CACHE = new Map()

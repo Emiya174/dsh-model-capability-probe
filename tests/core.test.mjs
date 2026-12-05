@@ -36,7 +36,7 @@ const model = (overrides = {}) => ({
   ...overrides,
 })
 const result = (overrides = {}) => ({
-  cacheSchema: 2,
+  cacheSchema: 3,
   fingerprint: 'fp-a',
   testedAt: new Date().toISOString(),
   image: { status: 'declared' },
@@ -285,7 +285,7 @@ test('cache requires current schema, fingerprint, and TTL', () => {
   storage.clear()
   core.writeCache('wb', { 'vendor/model-a': current })
   assert.deepEqual(core.readCache('wb'), { 'vendor/model-a': current })
-  storage.set('dsh.model-capability.result.v2.wb', JSON.stringify({ version: 1, results: { stale: current } }))
+  storage.set('dsh.model-capability.result.v3.wb', JSON.stringify({ version: 1, results: { stale: current } }))
   assert.deepEqual(core.readCache('wb'), {})
 })
 

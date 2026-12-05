@@ -18,8 +18,8 @@ window.__ModuleLoader__.load({
     const AUTO_KEY = 'dsh.model-capability.auto'
     const AUTO_ENABLE_KEY = 'dsh.model-capability.auto-enable'
     const METADATA_KEY = 'dsh.model-capability.metadata'
-    const RESULT_PREFIX = 'dsh.model-capability.result.v2.'
-    const CACHE_SCHEMA = 2
+    const RESULT_PREFIX = 'dsh.model-capability.result.v3.'
+    const CACHE_SCHEMA = 3
     const CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000
     const WRITABLE_REASONING_LEVELS = new Set(['minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
     const PROBE_CONCURRENCY = 3
